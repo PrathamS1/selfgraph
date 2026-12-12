@@ -35,39 +35,74 @@ export const PATTERNS: ReadonlyArray<readonly [string, string, string]> = [
   [`${NAME}:[ \\t]*`, `${QUOTED}|(?=${VALUE}*[0-9])${VALUE}{8,}`, "[redacted]"],
 ];
 
+/**
+ * Find a pattern's next match that is not empty.
+ *
+ * @param pattern (RegExp): the compiled pattern, with the g flag.
+ * @param text (string): the text.
+ * @param at (number): the index to search from.
+ * @return (RegExpExecArray | null): the match, or null when there is none.
+ */
+function search(pattern: RegExp, text: string, at: number): RegExpExecArray | null {
+  pattern.lastIndex = at;
+  let match = pattern.exec(text);
+  while (match && !match[0]) {
+    pattern.lastIndex = match.index + 1;
+    match = pattern.exec(text);
+  }
+  return match;
+}
+
+/**
+ * Read which shared pattern matched.
+ *
+ * @param match (RegExpExecArray): a match of the joined shared patterns.
+ * @return ([string, string, boolean]): the text kept before the secret, its mask, and whether it is a private block.
+ */
+function sharedMask(match: RegExpExecArray): [string, string, boolean] {
+  const index = PATTERNS.findIndex((_, i) => match[2 * i + 2] !== undefined);
+  return [match[2 * index + 1]!, PATTERNS[index]![2], index === 0];
+}
+
 export class Redactor {
-  private readonly pattern: RegExp;
+  private readonly patterns: RegExp[];
 
   /**
-   * Compile the shared patterns, then each extra pattern, into one left-to-right scan.
+   * Compile the shared patterns into one expression and each extra pattern alone, so its groups stay its own.
    *
    * @param extra (readonly string[]): extra regular expressions whose matches are masked as secrets.
    */
   constructor(extra: readonly string[] = []) {
     const parts = PATTERNS.map(([before, secret]) => `(${before})(${secret})`);
-    this.pattern = new RegExp([...parts, ...extra.map((p) => `(?:${p})`)].join("|"), "gi");
+    this.patterns = [parts.join("|"), ...extra.map((p) => `(?:${p})`)].map((p) => new RegExp(p, "gi"));
   }
 
   /**
-   * Mask every private block and secret in a text.
+   * Mask every private block and secret in a text, left to right, the earlier pattern first on a tie.
    *
    * @param text (string): the text.
    * @return ([string, number, number]): the masked text, the secrets masked, and the private blocks masked.
    */
   mask(text: string): [string, number, number] {
-    const counts = [0, 0];
-    const masked = text.replace(this.pattern, (...args: unknown[]) => {
-      if (!args[0]) return "";
-      for (const [index, [, , mask]] of PATTERNS.entries()) {
-        if (args[2 * index + 2] !== undefined) {
-          counts[index === 0 ? 1 : 0]! += 1;
-          return `${args[2 * index + 1]}${mask}`;
-        }
+    const counts: [number, number] = [0, 0];
+    let masked = "";
+    let at = 0;
+    const found = this.patterns.map((p) => search(p, text, 0));
+    for (;;) {
+      let which = -1;
+      for (const [i, m] of found.entries()) {
+        if (m && (which < 0 || m.index < found[which]!.index)) which = i;
       }
-      counts[0]! += 1;
-      return "[redacted]";
-    });
-    return [masked, counts[0]!, counts[1]!];
+      if (which < 0) return [masked + text.slice(at), ...counts];
+      const match = found[which]!;
+      const [before, mask, hidden] = which === 0 ? sharedMask(match) : ["", "[redacted]", false];
+      counts[hidden ? 1 : 0] += 1;
+      masked += text.slice(at, match.index) + before + mask;
+      at = match.index + match[0].length;
+      for (const [i, m] of found.entries()) {
+        if (m && m.index < at) found[i] = search(this.patterns[i]!, text, at);
+      }
+    }
   }
 
   /**

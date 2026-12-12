@@ -135,6 +135,11 @@ def test_a_bad_redact_option_fails_before_any_write(value, message):
     assert stored(g) == []
 
 
+def test_extra_patterns_may_name_their_groups_alike():
+    rules = redactor([r"(?P<id>ACME-\d+)", r"(?P<id>CORP-\d+)"])
+    assert rules.mask("ACME-1 and CORP-2") == ("[redacted] and [redacted]", 2, 0)
+
+
 def test_the_redact_setting_reads_words_and_json_lists():
     assert check_settings(store_settings(redact=None)).redact is True
     assert check_settings(store_settings(redact=" ")).redact is True

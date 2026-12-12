@@ -542,7 +542,8 @@ await graph.insert.text(note, source_id="note", redact=False)  # this call keeps
 
 Patterns match case-insensitively, with `\b`, `\w`, and `\d` limited to
 ASCII, the same in Python and TypeScript. Write extra patterns in syntax both
-regex engines accept. `insert.sync` masks each text before it hashes it, so an
+regex engines accept. A group or backreference in one pattern never refers to
+another pattern. `insert.sync` masks each text before it hashes it, so an
 unchanged note with a secret stays unchanged on the next sync. The CLI takes
 `--redact` and the MCP server `SELFGRAPH_REDACT`: `true`, `false`, or a JSON
 list of extra patterns. Masking does not touch text stored before it was on;

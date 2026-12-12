@@ -44,35 +44,60 @@ PATTERNS: tuple[tuple[str, str, str], ...] = (
 _FLAGS = re.ASCII | re.IGNORECASE
 
 
+def _search(pattern: re.Pattern[str], text: str, at: int) -> re.Match[str] | None:
+    """Find a pattern's next match that is not empty.
+
+    @param pattern (re.Pattern[str]): the compiled pattern.
+    @param text (str): the text.
+    @param at (int): the index to search from.
+    @return (re.Match[str] | None): the match, or None when there is none.
+    """
+    match = pattern.search(text, at)
+    while match is not None and not match.group(0):
+        match = pattern.search(text, match.end() + 1) if match.end() < len(text) else None
+    return match
+
+
+def _shared_mask(match: re.Match[str]) -> tuple[str, str, bool]:
+    """Read which shared pattern matched.
+
+    @param match (re.Match[str]): a match of the joined shared patterns.
+    @return (tuple[str, str, bool]): the text kept before the secret, its mask, and whether it is a private block.
+    """
+    index = next(i for i in range(len(PATTERNS)) if match.group(2 * i + 2) is not None)
+    return match.group(2 * index + 1), PATTERNS[index][2], index == 0
+
+
 class Redactor:
     def __init__(self, extra: Sequence[str] = ()) -> None:
-        """Compile the shared patterns, then each extra pattern, into one left-to-right scan.
+        """Compile the shared patterns into one expression and each extra pattern alone, so its groups stay its own.
 
         @param extra (Sequence[str]): extra regular expressions whose matches are masked as secrets.
         """
         parts = [f"({before})({secret})" for before, secret, _ in PATTERNS]
-        self._pattern = re.compile("|".join([*parts, *(f"(?:{p})" for p in extra)]), _FLAGS)
+        self._patterns = [re.compile(p, _FLAGS) for p in ("|".join(parts), *(f"(?:{p})" for p in extra))]
 
     def mask(self, text: str) -> tuple[str, int, int]:
-        """Mask every private block and secret in a text.
+        """Mask every private block and secret in a text, left to right, the earlier pattern first on a tie.
 
         @param text (str): the text.
         @return (tuple[str, int, int]): the masked text, the secrets masked, and the private blocks masked.
         """
         counts = [0, 0]
-
-        def replace(match: re.Match[str]) -> str:
-            if not match.group(0):
-                return ""
-            for index, (_, _, mask) in enumerate(PATTERNS):
-                if match.group(2 * index + 2) is not None:
-                    counts[index == 0] += 1
-                    return match.group(2 * index + 1) + mask
-            counts[0] += 1
-            return "[redacted]"
-
-        masked = self._pattern.sub(replace, text)
-        return masked, counts[0], counts[1]
+        out: list[str] = []
+        at = 0
+        found = [_search(p, text, 0) for p in self._patterns]
+        while hits := [(m.start(), i, m) for i, m in enumerate(found) if m is not None]:
+            start, which, match = min(hits, key=lambda hit: hit[:2])
+            before, mask, private = _shared_mask(match) if which == 0 else ("", "[redacted]", False)
+            counts[private] += 1
+            out += [text[at:start], before, mask]
+            at = match.end()
+            found = [
+                _search(p, text, at) if m is not None and m.start() < at else m
+                for p, m in zip(self._patterns, found, strict=True)
+            ]
+        return "".join([*out, text[at:]]), counts[0], counts[1]
 
     def mask_evidence(self, evidence: list[_Quoted]) -> tuple[list[_Quoted], int, int]:
         """Mask the quote of every evidence record.
