@@ -342,7 +342,8 @@ async def _unreferenced(runner: Any, ns: str, eids: list[str]) -> list[str]:
     @return (list[str]): the ids still orphaned, in the given order.
     """
     used = {eid for r in (await _current_touching(runner, ns, eids)).values() for eid in (r.from_entity, r.to_entity)}
-    used.update(row["target_id"] for row in await _ops._nodes_where(runner, ns, L_EVIDENCE, "target_id", eids))
+    rows = await _ops._nodes_where(runner, ns, L_EVIDENCE, "target_id", eids)
+    used.update(row["target_id"] for row in rows if not _ops.is_hand(row))
     return [eid for eid in eids if eid not in used]
 
 
@@ -360,7 +361,8 @@ async def referenced_entities(runner: Any, ns: str, relations: list[Relation]) -
     decisions = await _ops._paged(partial(_ops.list_traces, runner, ns, actor_entity=None, status=None))
     evidence = await _ops._paged(partial(runner.match_nodes, ns, L_EVIDENCE, order_by="id"))
     merged = {m[side] for m in await scan_live_merges(runner, ns) for side in ("survivor_id", "absorbed_id")}
-    return referenced(relations, preferences, decisions, merged) | {row["target_id"] for row in evidence}
+    sourced = {row["target_id"] for row in evidence if not _ops.is_hand(row)}
+    return referenced(relations, preferences, decisions, merged) | sourced
 
 
 def retired_versions(edges: list[dict], before: datetime) -> list[dict]:
@@ -592,9 +594,12 @@ async def merge_relations(
     if not found:
         return counts, False, None
     evidence = []
+    await _ops.settle_hand(runner, ns, await _ops.evidence_of(runner, ns, [survivor, *(rel.id for rel in found)]))
     for rel in found:
         rows = await _ops._paged(partial(runner.match_nodes, ns, L_EVIDENCE, equals={"target_id": rel.id}))
         evidence.extend(decode_evidence(row) for row in rows)
+        if not rows:
+            evidence.append(_ops.HAND)
     merged, conflicts = fold_properties(current, found)
     first = min((aware(r.event_time) for r in (current, *found) if r.event_time is not None), default=None)
     same_time = to_iso(first) == to_iso(current.event_time)
@@ -1168,7 +1173,7 @@ async def inspect(runner: Any, ns: str, schema: Schema | None) -> tuple[dict[str
         "entity_types": _by_type(entities),
         "relation_types": _by_type(relations),
     }
-    supported = {row["target_id"] for row in evidence}
+    supported = {row["target_id"] for row in evidence if not _ops.is_hand(row)}
     merged = {m[side] for m in await scan_live_merges(runner, ns) for side in ("survivor_id", "absorbed_id")}
     return counts, lint(entities, relations, preferences, decisions, supported, schema, merged)
 

@@ -332,7 +332,7 @@ it("insert tools send ids and counts unless full_result", async () => {
 it("insert_text cuts the source diff and counts it", async () => {
   await configure({ namespace: uniqueNs("mcp_insert_diff") });
   const facts = peopleAtMissingCompanies(DEFAULT_PAGE_LIMIT + 5);
-  await mcpOk("insert_facts", { facts, placeholders: true });
+  await mcpOk("insert_facts", { facts, placeholders: true, source_id: "staff" });
   const added = await mcpOk<InsertReply>("insert_text", { text: "staff list", source_id: "staff", facts });
   expect(added.counts.relations).toBe(DEFAULT_PAGE_LIMIT + 5);
   const args = { text: "nobody", source_id: "staff", replace_source: true, facts: { entities: [] } };

@@ -317,9 +317,10 @@ export async function mergeRelations(
   if ([current, ...found].some((rel) => rel.certified_at !== null)) return [counts, true, null];
   if (!found.length) return [counts, false, null];
   const evidence: Evidence[] = [];
+  await ops.settleHand(runner, ns, await ops.evidenceRowsOf(runner, ns, [survivor, ...found.map((rel) => rel.id)]));
   for (const rel of found) {
     const rows = await ops.scan(ops.nodeListing(runner, ns, L_EVIDENCE, { equals: { target_id: rel.id } }));
-    evidence.push(...rows.map(decodeEvidence));
+    evidence.push(...(rows.length ? rows.map(decodeEvidence) : [ops.HAND]));
   }
   const [merged, conflicts] = foldProperties(current, found);
   const first = earliest([current.event_time, ...found.map((rel) => rel.event_time)]);
@@ -513,7 +514,9 @@ async function unreferenced(runner: GraphPrimitives, ns: string, eids: readonly 
   const used = new Set(
     [...(await currentTouching(runner, ns, eids)).values()].flatMap((r) => [r.from_entity, r.to_entity]),
   );
-  for (const row of await ops.nodesWhere(runner, ns, L_EVIDENCE, "target_id", eids)) used.add(row.target_id as string);
+  for (const row of await ops.nodesWhere(runner, ns, L_EVIDENCE, "target_id", eids)) {
+    if (!ops.isHand(row)) used.add(row.target_id as string);
+  }
   return eids.filter((eid) => !used.has(eid));
 }
 
@@ -535,7 +538,7 @@ export async function referencedEntities(
   const evidence = await ops.scan(ops.nodeListing(runner, ns, L_EVIDENCE, {}));
   const merged = (await scanLiveMerges(runner, ns)).flatMap((m) => [m.survivor_id as string, m.absorbed_id as string]);
   const used = referenced(relations, preferences, decisions, merged);
-  for (const row of evidence) used.add(row.target_id as string);
+  for (const row of evidence) if (!ops.isHand(row)) used.add(row.target_id as string);
   return used;
 }
 
@@ -1376,7 +1379,7 @@ export async function inspect(
     entity_types: byType(entities),
     relation_types: byType(relations),
   };
-  const supported = new Set(evidence.map((row) => row.target_id as string));
+  const supported = new Set(evidence.filter((row) => !ops.isHand(row)).map((row) => row.target_id as string));
   const merged = (await scanLiveMerges(runner, ns)).flatMap((m) => [m.survivor_id as string, m.absorbed_id as string]);
   return [counts, lint(entities, relations, preferences, decisions, supported, schema, merged)];
 }

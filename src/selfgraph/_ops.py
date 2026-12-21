@@ -865,7 +865,7 @@ async def _live_sources(
         versions = {**versions, **overrides}
     out: dict[str, set[str]] = {}
     for row in rows:
-        if not versions.get(row.get("source_version") or "", {}).get("replaced_by"):
+        if not is_hand(row) and not versions.get(row.get("source_version") or "", {}).get("replaced_by"):
             out.setdefault(row["target_id"], set()).add(row["source_id"])
     return out
 
@@ -911,6 +911,71 @@ async def _write_source_counts(runner: Any, ns: str, counts: Mapping[str, int]) 
 
 
 DIRECT = ""
+HAND = Evidence(source_id="", source_version=":manual")
+
+
+def is_hand(row: Mapping[str, Any]) -> bool:
+    """Whether a stored evidence row is the record that a target was also written without a source.
+
+    The row is stored only on an entity or relation that has other evidence too: one with no evidence at all was
+    written by hand. No read lists it, and it counts as no source.
+
+    @param row (Mapping[str, Any]): the stored evidence row.
+    @return (bool): True for the record of a hand write.
+    """
+    return row.get("source_version") == HAND.source_version
+
+
+def _hand_id(target: str) -> str:
+    return _ids.evidence_id(target, HAND.source_id, HAND.source_version, None, None, None, None)
+
+
+def hand_row(properties: Mapping[str, Any], aliases: Iterable[str] = ()) -> dict[str, Any]:
+    """An evidence row, with no id, for the hand write that a target with no evidence implies.
+
+    @param properties (Mapping[str, Any]): the target's properties.
+    @param aliases (Iterable[str]): an entity's aliases and name.
+    @return (dict[str, Any]): the row.
+    """
+    return {**HAND.model_dump(), **_values_props(stated_values(properties, aliases))}
+
+
+def _hand_values(props: Mapping[str, Any]) -> dict[str, Any]:
+    """The property values and aliases a hand write gave, read from what the entity or relation it wrote stores.
+
+    @param props (Mapping[str, Any]): the stored entity or relation version.
+    @return (dict[str, Any]): the values, as stated_values gives them.
+    """
+    names = [*(props.get("aliases") or []), props["name"]] if "name" in props else []
+    return stated_values(_stored_json(props, "properties_json", {}, dict), names)
+
+
+async def _edit_hand(runner: Any, ns: str, edits: Mapping[str, Mapping[str, Any]]) -> None:
+    """Apply hand updates to the values the record of a hand write keeps, for the targets that have one.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param edits (Mapping[str, Mapping[str, Any]]): by target id, the properties and aliases set, and those removed
+        under remove_properties and remove_aliases.
+    @return (None): nothing.
+    """
+    rows = await _nodes_by_id(runner, ns, L_EVIDENCE, [_hand_id(t) for t in edits])
+    changed = []
+    for evid, row in rows.items():
+        edit, had = edits[row["target_id"]], evidence_values(row)
+        dropped = set(edit.get("remove_aliases") or ())
+        values = {
+            "properties": _merge_props(
+                had.get("properties", {}), edit.get("properties"), edit.get("remove_properties") or ()
+            ),
+            "aliases": [
+                a for a in _dedup_list([*had.get("aliases", []), *(edit.get("aliases") or [])]) if a not in dropped
+            ],
+        }
+        if not _json_equal(_add_values({}, values), had):
+            changed.append((evid, {**row, "values_json": _dumps(_add_values({}, values))}))
+    if changed:
+        await runner.upsert_nodes(ns, L_EVIDENCE, changed)
 
 
 async def stored_embeddings(runner: Any, ns: str, keys: Mapping[str, str], size: int) -> dict[str, list[float]]:
@@ -1082,7 +1147,7 @@ async def _witnessed(runner: Any, ns: str, held: Mapping[str, int]) -> set[str]:
 
 async def _held_sources(
     runner: Any, ns: str, targets: list[str], sources: list[str], held: Mapping[str, int]
-) -> tuple[dict[str, set[str]], dict[str, int]]:
+) -> tuple[dict[str, set[str]], dict[str, int], set[str]]:
     """Read what the targets' counts start from: the live sources of a target with a whole stored count among the
     given sources only, and every live source of any other target.
 
@@ -1091,12 +1156,13 @@ async def _held_sources(
     @param targets (list[str]): the targets that gain an evidence record.
     @param sources (list[str]): the sources of the records they gain.
     @param held (Mapping[str, int]): the stored source count of each target the caller read.
-    @return (tuple[dict[str, set[str]], dict[str, int]]): each target's live sources read, and the count of its live
-        sources left unread.
+    @return (tuple[dict[str, set[str]], dict[str, int], set[str]]): each target's live sources read, the count of its
+        live sources left unread, and the targets with no evidence at all.
     """
     whole = await _witnessed(runner, ns, {t: held[t] for t in targets if held.get(t, 0) >= _WITNESS_FROM})
     rest = [t for t in targets if t not in whole]
-    sources_of = await _live_sources(runner, ns, await _nodes_where(runner, ns, L_EVIDENCE, "target_id", rest))
+    held_rows = await _nodes_where(runner, ns, L_EVIDENCE, "target_id", rest)
+    sources_of = await _live_sources(runner, ns, held_rows)
     rows: list[dict] = []
     for batch in _batches(list(whole)):
         for of in _batches(sources):
@@ -1107,7 +1173,39 @@ async def _held_sources(
     for t in whole:
         sources_of[t] = live.get(t, set())
         unread[t] = held[t] - len(sources_of[t])
-    return sources_of, unread
+    return sources_of, unread, set(rest).difference(row["target_id"] for row in held_rows)
+
+
+def _add_hand_writes(
+    pending: dict[str, tuple[str, Evidence, dict[str, None]]],
+    gave: dict[str, dict[str, Any]],
+    bare: set[str],
+    unbacked: set[str],
+    stored_props: Mapping[str, Mapping[str, Any]],
+) -> set[str]:
+    """Add the record of the hand write behind each stored target that gets its first evidence, and drop the ones
+    that a target with no evidence implies.
+
+    @param pending (dict[str, tuple[str, Evidence, dict[str, None]]]): the evidence to record by id, updated in place.
+    @param gave (dict[str, dict[str, Any]]): each record's stated values by id, updated in place.
+    @param bare (set[str]): the stored targets with no evidence.
+    @param unbacked (set[str]): the targets with no evidence, stored or new.
+    @param stored_props (Mapping[str, Mapping[str, Any]]): the stored properties by target id.
+    @return (set[str]): the targets whose hand write was ended by hand, which no longer keeps them current.
+    """
+    backed = {t for t, ev, statements in pending.values() if ev != HAND or list(statements) != [DIRECT]}
+    ended = set()
+    for target in sorted(unbacked & {t for t, *_ in pending.values()}):
+        evid = _hand_id(target)
+        if target not in backed:
+            del pending[evid]
+        elif target in bare and target in stored_props:
+            props = stored_props[target]
+            if evid not in pending and props.get("invalidated_at") and not props.get("invalidated_by"):
+                ended.add(target)
+            pending.setdefault(evid, (target, HAND, {}))[2].setdefault(DIRECT)
+            gave[evid] = _add_values(_hand_values(props), gave.get(evid, {}))
+    return ended
 
 
 async def _plan_evidence(
@@ -1120,6 +1218,7 @@ async def _plan_evidence(
     held: Mapping[str, int] | None = None,
     count: bool = True,
     values: Sequence[Mapping[str, Any]] | None = None,
+    stored_props: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> tuple[list[tuple[str, dict]], dict[str, int]]:
     """Find which evidence records are not stored yet and how many distinct sources each target then holds.
 
@@ -1135,17 +1234,24 @@ async def _plan_evidence(
     also keeps the property values and aliases its statements gave (see stated_values), so erase_source can take
     back what only one source wrote.
 
+    HAND as the evidence is a write without a source. A target with no evidence was written by hand, so nothing is
+    stored for one no source states. When a source first states a stored target with no evidence, the hand write is
+    recorded with it (see is_hand), as is one on a target a source stated. Each new record on an entity or relation
+    is tracked: a hand write it knew of has its own record, where older rows need _written_by_hand.
+
     @param runner (Any): graph runner.
     @param ns (str): namespace.
-    @param items (list[tuple[str, Evidence]]): (target id, evidence) pairs to record.
+    @param items (list[tuple[str, Evidence]]): (target id, evidence) pairs to record, HAND for one with no source.
     @param new_targets (set[str]): targets known to have no stored evidence.
     @param via (list[list[str]] | None): each item's statements, as via_of gives them; None for all direct.
     @param held (Mapping[str, int] | None): the stored source count of targets the caller read under its lock.
     @param count (bool): count sources; False skips the reads for a caller that stores no count.
     @param values (Sequence[Mapping[str, Any]] | None): each item's stated values, as stated_values gives them; None
         for none.
+    @param stored_props (Mapping[str, Mapping[str, Any]] | None): the properties of the stored entities and relation
+        versions among the targets, placeholders left out, to record a hand write from.
     @return (tuple[list[tuple[str, dict]], dict[str, int]]): the records to write, and the source count of each target
-        that gains a source.
+        that gains a source or the record of a hand write, since a retired relation it states again keeps an old one.
     """
     pending: dict[str, tuple[str, Evidence, dict[str, None]]] = {}
     gave: dict[str, dict[str, Any]] = {}
@@ -1161,14 +1267,16 @@ async def _plan_evidence(
     unstored = [evid for evid in known if evid not in stored]
     sources_of: dict[str, set[str]] = {}
     unread: dict[str, int] = {}
+    bare: set[str] = set()
     if count and unstored:
-        sources_of, unread = await _held_sources(
+        sources_of, unread, bare = await _held_sources(
             runner,
             ns,
             _dedup_list(pending[evid][0] for evid in unstored),
             _dedup_list(pending[evid][1].source_id for evid in unstored),
             held or {},
         )
+    ended = _add_hand_writes(pending, gave, bare, bare | new_targets, stored_props or {})
     records: list[tuple[str, dict]] = []
     counts: dict[str, int] = {}
     added: dict[str, list[str]] = {}
@@ -1178,15 +1286,25 @@ async def _plan_evidence(
             new_via = [s for s in statements if s not in held_via]
             had = evidence_values(stored[evid])
             more = _add_values(had, gave.get(evid, {}))
-            if new_via or more != had:
+            if new_via or more != had or stored[evid].get("ended"):
                 grown = {"via": [*held_via, *new_via]} if new_via else {}
+                if stored[evid].get("ended"):
+                    grown["ended"] = None
                 records.append((evid, {**stored[evid], **grown, **_values_props(more)}))
             continue
         props = encode_evidence_props(ns=ns, id=evid, target_id=target, evidence=ev)
         if list(statements) != [DIRECT]:
             props["via"] = list(statements)
         props.update(_values_props(gave.get(evid, {})))
+        if lower(target.partition(":")[0]) not in ("preference", "decision"):
+            props["tracked"] = True
+        if target in ended:
+            props["ended"] = True
         records.append((evid, props))
+        if is_hand(props):
+            if target not in new_targets:
+                counts.setdefault(target, unread.get(target, 0) + len(sources_of.get(target, ())))
+            continue
         added.setdefault(target, []).append(evid)
         sources = sources_of.setdefault(target, set())
         if count and ev.source_id not in sources:
@@ -1195,7 +1313,7 @@ async def _plan_evidence(
     marks = [
         (_witness_id(t), {"id": _witness_id(t), "ns": ns, "target_id": t, "count": n, "evidence": added[t]})
         for t, n in counts.items()
-        if n >= _WITNESS_FROM and len(added[t]) <= _WITNESS_EVIDENCE and t not in new_targets
+        if n >= _WITNESS_FROM and t in added and len(added[t]) <= _WITNESS_EVIDENCE and t not in new_targets
     ]
     for batch in _batches(marks):
         await runner.upsert_nodes(ns, L_SOURCE_COUNT, batch)
@@ -1252,9 +1370,13 @@ async def list_evidence(runner: Any, ns: str, target_id: str, *, kind: str, skip
         target_id = _ids.canonical_entity_id(target_id)
     else:
         _ids._require_str(f"{kind} id", target_id)
+    hand = _hand_id(target_id)
+    extra = int(await runner.node_exists(ns, L_EVIDENCE, hand))
     rows = await runner.match_nodes(
-        ns, L_EVIDENCE, equals={"target_id": target_id}, order_by="id", skip=skip, limit=limit
+        ns, L_EVIDENCE, equals={"target_id": target_id}, order_by="id", skip=skip, limit=limit + extra
     )
+    if extra:
+        rows = rows[1:] if rows and rows[0]["id"] > hand else [row for row in rows if row["id"] != hand][:limit]
     if not rows:
         if kind == "entity":
             if not await runner.node_exists(ns, L_ENTITY, target_id):
@@ -1762,6 +1884,7 @@ async def upsert_entities(
         if via is None
         else [list(via[eid][i]) if eid in via else [DIRECT] for eid in eids for i in range(len(evidence))],
         held={eid: e.source_count for eid, e in stored.items()},
+        stored_props={eid: p for eid, p in raw.items() if not stored[eid].placeholder},
         values=[
             values[eid][i] if values is not None and eid in values else stated[eid]
             for eid in eids
@@ -2178,6 +2301,7 @@ async def update_entities(
     for etype, group in by_type.items():
         for batch in _batches(group):
             await runner.upsert_nodes(ns, L_ENTITY, batch, extra_label=etype)
+    await _edit_hand(runner, ns, dict(writes))
     return results
 
 
@@ -4475,6 +4599,7 @@ async def upsert_relations(
         new_targets=set(rids) - set(stored),
         via=None if via is None else [records for *_, item in folded for records in item],
         held={rid: _relation_of(edge).source_count for rid, edge in stored.items()},
+        stored_props={rid: edge["props"] for rid, edge in stored.items()},
         values=[v for rid, *_ in keyed for v in gave[rid]],
     )
     tracker, existing = await _contradiction_check(
@@ -4689,9 +4814,11 @@ async def create_relation(
     records, counts = await _plan_evidence(
         runner,
         ns,
-        [(rid, ev) for ev in evidence],
+        [(rid, ev) for ev in evidence or [HAND]],
         new_targets=set() if prior else {rid},
         held={rid: prior.source_count} if prior else None,
+        values=None if evidence else [stated_values(properties)],
+        stored_props={rid: newest["props"]} if newest else None,
     )
     created_at = now()
     props = encode_relation_props(
@@ -4836,7 +4963,9 @@ async def update_relations(
 
     async def plan() -> tuple[list[tuple[str, dict]], dict[str, int]]:
         cited = [(rid, ev) for rid, (*_, evidence) in zip(rids, changes, strict=True) for ev in evidence or []]
-        return await _plan_evidence(runner, ns, cited, new_targets=set())
+        states = await _relation_states(runner, ns, _dedup_list(rid for rid, _ in cited)) if cited else {}
+        props = {rid: edge["props"] for rid, edge in states.items()}
+        return await _plan_evidence(runner, ns, cited, new_targets=set(), stored_props=props)
 
     stored, planned = await _lock_current_relations(runner, ns, rids, plan)
     currents = {rid: _relation_of(edge) for rid, edge in stored.items()}
@@ -4922,6 +5051,12 @@ async def update_relations(
         for batch in _batches(rows):
             await runner.create_edges(ns, L_ENTITY, L_ENTITY, batch)
     await _write_evidence(runner, ns, records, created_at)
+    edits = {
+        rid: {"properties": props, "remove_properties": gone}
+        for rid, (props, gone, *_) in zip(rids, changes, strict=True)
+        if props or gone
+    }
+    await _edit_hand(runner, ns, edits)
     settled = False
     for current, version, new_event_time in written:
         rel = decode_relation(version, from_entity=current.from_entity, to_entity=current.to_entity, type=current.type)
@@ -5710,7 +5845,7 @@ async def with_known_sources(runner: Any, ns: str, records: list[_Sourced], know
     rows = [
         row
         for row in await _nodes_where(runner, ns, L_EVIDENCE, "target_id", [r.id for r in records])
-        if _known_by(from_iso(row.get("created_at")), known)
+        if not is_hand(row) and _known_by(from_iso(row.get("created_at")), known)
     ]
     versions = await _evidence_versions(runner, ns, rows)
     sources: dict[str, set[str]] = {}
@@ -6143,12 +6278,15 @@ async def end_relation(
         raise ValidationError(
             f"relation {rid} took effect at {json_iso(start)}, so it can only end after that", field="at"
         )
-    records, counts = await _plan_evidence(runner, ns, [(rid, ev) for ev in evidence or []], new_targets=set())
     edge = cast(dict, await _newest_edge(runner, ns, rid, _is_relation_type))
+    cited = [(rid, ev) for ev in evidence or []]
+    records, counts = await _plan_evidence(runner, ns, cited, new_targets=set(), stored_props={rid: edge["props"]})
     if rid in counts:
         edge = {**edge, "props": {**edge["props"], "source_count": counts[rid]}}
     [ended] = await retire_relations(runner, ns, [(edge, None, when)], known)
     await _write_evidence(runner, ns, records, known)
+    if (hand := await runner.get_node(ns, L_EVIDENCE, _hand_id(rid))) is not None:
+        await runner.upsert_node(ns, L_EVIDENCE, _hand_id(rid), {**hand, "ended": True})
     return ended
 
 
@@ -6443,8 +6581,8 @@ async def replace_source(
     replacements, with when each was written and undone, in replacements_json for known_at reads.
 
     A relation with evidence from the given version, or from a version of another source that was not itself
-    replaced, stays current, and so does a certified one, with a "certified_kept" warning. Evidence recorded by hand
-    has no stored version and always counts.
+    replaced, stays current, and so does one also written without a source, and a certified one, with a
+    "certified_kept" warning. Evidence recorded by hand has no stored version and always counts.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -6707,10 +6845,11 @@ async def _unstate(runner: Any, ns: str, erased: list[dict], others: list[dict],
 async def erase_source(
     runner: Any, ns: str, source_id: str, caps: Mapping[str, RelationCap] | None = None, dry_run: bool = False
 ) -> dict[str, Any]:
-    """Erase a stored source for good: retire it, delete the facts no other source backs and the merges that moved
+    """Erase a stored source for good: retire it, delete the facts only it wrote and the merges that moved
     its evidence, settle the max_count endpoints only after those deletes so a fact they displaced comes back from
     its own start, take the values only it stated off the facts that stay, then delete its evidence, passages,
-    versions, and node. An entity that entities.create made or that a kept fact still references is kept.
+    versions, and node. A fact or entity also written without a source is kept, and so is an entity that a kept fact
+    still references.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -6727,9 +6866,9 @@ async def erase_source(
     rows = await _paged(fetch, page=_BATCH)
     evidence = [row["id"] for row in rows]
     targets = _dedup_list(row["target_id"] for row in rows)
-    others = [
-        r for r in await _nodes_where(runner, ns, L_EVIDENCE, "target_id", targets) if r["source_id"] != source_id
-    ]
+    support = await evidence_of(runner, ns, targets)
+    others = [r for held_rows in support.values() for r in held_rows if r["source_id"] != source_id]
+    others += await settle_hand(runner, ns, support, dry_run)
     shared = {row["target_id"] for row in others}
     kinds: dict[str, list[str]] = {"relation": [], "preference": [], "decision": [], "entity": []}
     for target in targets:
@@ -6838,12 +6977,27 @@ async def list_sources(runner: Any, ns: str, *, skip: int, limit: int, after: st
     return [await _source_info(runner, ns, row) for row in rows]
 
 
+async def evidence_of(runner: Any, ns: str, ids: Iterable[str]) -> dict[str, list[dict]]:
+    """Read the evidence rows of some targets.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param ids (Iterable[str]): the target ids.
+    @return (dict[str, list[dict]]): the rows by target id, without the targets that have none.
+    """
+    support: dict[str, list[dict]] = {}
+    for row in await _nodes_where(runner, ns, L_EVIDENCE, "target_id", list(ids)):
+        support.setdefault(row["target_id"], []).append(row)
+    return support
+
+
 async def _source_support(
     runner: Any, ns: str, source_id: str, keep: str | None, ids: Iterable[str], restated: bool = False
 ) -> tuple[dict[str, list[dict]], Callable[[dict], bool]]:
     """Read the evidence of some targets, and tell which records still count once a source keeps only one version.
 
-    Evidence recorded by hand has no stored version and always counts.
+    Evidence recorded by hand has no stored version and always counts, and so does the record of a hand write until
+    relations.end ends the relation.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -6854,9 +7008,7 @@ async def _source_support(
     @return (tuple[dict[str, list[dict]], Callable[[dict], bool]]): the evidence rows by target id, and whether a row
         still counts.
     """
-    support: dict[str, list[dict]] = {}
-    for row in await _nodes_where(runner, ns, L_EVIDENCE, "target_id", list(ids)):
-        support.setdefault(row["target_id"], []).append(row)
+    support = await evidence_of(runner, ns, ids)
     others = _dedup_list(r["source_version"] for rows in support.values() for r in rows if r["source_id"] != source_id)
     replaced = {
         sv for sv, row in (await _nodes_by_id(runner, ns, L_SOURCE_VERSION, others)).items() if row.get("replaced_by")
@@ -6864,7 +7016,7 @@ async def _source_support(
 
     def active(r: dict) -> bool:
         if r["source_version"] == f"{r['source_id']}:manual":
-            return True
+            return not r.get("ended")
         if r["source_id"] == source_id:
             return not restated and r["source_version"] == keep
         return r["source_version"] not in replaced
@@ -6886,37 +7038,83 @@ async def _stated_elsewhere(runner: Any, ns: str, source_id: str, ids: list[str]
     return {rid for rid in ids if not support.get(rid) or any(map(active, support[rid]))}
 
 
-async def _written_by_hand(runner: Any, ns: str, ids: list[str], support: Mapping[str, list[dict]]) -> set[str]:
-    """Keep the preferences and decisions no current source stated when written, or rewritten since a source retired.
+async def _written_by_hand(
+    runner: Any, ns: str, ids: list[str], support: Mapping[str, list[dict]]
+) -> dict[str, dict[str, Any]]:
+    """Find, from the stored times, the facts and entities no current source stated when written, or rewritten since
+    a source retired.
+
+    Preferences and decisions keep no record of a hand write, and entities and relations written by an older version
+    have none either (see is_hand), so only times tell. A relation whose first versions were compacted away counts as
+    written by hand, since nothing shows a source wrote it. Ids with the record are left out, as are relations and
+    entities whose evidence is all tracked.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
     @param ids (list[str]): the candidate ids.
     @param support (Mapping[str, list[dict]]): the evidence rows by target id.
-    @return (set[str]): the ids written by hand.
+    @return (dict[str, dict[str, Any]]): by id, the stored properties of the hand write.
     """
+    ids = [tid for tid in ids if not any(map(is_hand, support.get(tid, [])))]
+    tracked = {tid for tid in ids if support.get(tid) and all(r.get("tracked") for r in support[tid])}
+    undated = [tid for tid in ids if tid not in tracked]
     traces = await _nodes_by_id(runner, ns, L_TRACE, ids)
-    starts = {tid: from_iso(traces[tid]["created_at"]) for tid in ids if tid in traces}
+    starts = {tid: traces[tid] for tid in undated if tid in traces}
+    hand: dict[str, dict[str, Any]] = {}
+    others = []
     for tid in ids:
-        if tid in traces or not tid.startswith("preference:"):
+        kind = lower(tid.partition(":")[0])
+        if tid in traces or (kind != "preference" and tid in tracked):
             continue
-        edges = sorted(await _typed_edge_versions(runner, ns, tid, _is_preference_type), key=_revision)
+        if kind not in ("preference", "relation"):
+            others.append(tid)
+            continue
+        keep = _is_preference_type if kind == "preference" else _is_relation_type
+        edges = sorted(await _typed_edge_versions(runner, ns, tid, keep), key=_revision)
         ended = _dedup_list(e["props"]["invalidated_by"] for e in edges if e["props"].get("invalidated_by"))
         retired = await _nodes_by_id(runner, ns, L_SOURCE_VERSION, ended)
         cut = max((i + 1 for i, e in enumerate(edges) if e["props"].get("invalidated_by") in retired), default=0)
-        if cut < len(edges):
-            starts[tid] = from_iso(edges[cut]["props"]["created_at"])
+        if kind == "relation" and not cut and edges and _revision(edges[0]) > 1:
+            hand[tid] = edges[0]["props"]
+        elif cut < len(edges) and (cut or tid not in tracked):
+            starts[tid] = edges[cut]["props"]
+    for eid, node in (await _nodes_by_id(runner, ns, L_ENTITY, others)).items():
+        first = _stored_json(node, "history_json", [], list)[:1]
+        starts[eid] = {**node, "properties_json": _dumps(first[0]["properties"])} if first else node
     versions = await _evidence_versions(runner, ns, [r for tid in starts for r in support.get(tid, [])])
-    return {
-        tid
-        for tid, start in starts.items()
+    for tid, props in starts.items():
+        start = from_iso(props["created_at"])
         if not any(
             r.get("created_at")
             and _known_by(from_iso(r["created_at"]), start)
             and not _replaced_by(versions.get(r["source_version"]), start)
             for r in support.get(tid, [])
-        )
-    }
+        ):
+            hand[tid] = props
+    return hand
+
+
+async def settle_hand(
+    runner: Any, ns: str, support: Mapping[str, list[dict]], dry_run: bool = False
+) -> list[dict[str, Any]]:
+    """Record the hand writes that only times show, before evidence they are told by moves or goes.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param support (Mapping[str, list[dict]]): the evidence rows by target id.
+    @param dry_run (bool): only find them and write nothing.
+    @return (list[dict[str, Any]]): the evidence row that records each one.
+    """
+    found = await _written_by_hand(runner, ns, sorted(support), support)
+    hand = []
+    for tid, props in sorted(found.items()):
+        row = encode_evidence_props(ns=ns, id=_hand_id(tid), target_id=tid, evidence=HAND)
+        hand.append({**row, **_values_props(_hand_values(props)), "tracked": True, "created_at": props["created_at"]})
+    if not dry_run:
+        told = [{**r, "tracked": True} for rows in support.values() for r in rows if not r.get("tracked")]
+        for batch in _batches([(row["id"], row) for row in (*told, *hand)]):
+            await runner.upsert_nodes(ns, L_EVIDENCE, batch)
+    return hand
 
 
 async def _stale_stances(runner: Any, ns: str, retired: list[dict]) -> list[dict]:
@@ -7172,8 +7370,8 @@ async def _supersede_source(
     version was replaced before, of each of its targets. The version marks are returned unwritten, for the caller to
     write last.
 
-    A relation or preference is retired at the effective time, and a decision is marked reversed. A preference or
-    decision written by hand stays, and a preference a retired opposite stance superseded comes back when still stated.
+    A relation or preference is retired at the effective time, and a decision is marked reversed. One written by hand
+    stays, and a preference a retired opposite stance superseded comes back when still stated.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -7291,7 +7489,9 @@ async def _supersede_source(
             mark = {"replaced_at": to_iso(at), "replaced_by": by, "replacements_json": _dumps(history)}
             marks.append((row["id"], {**row, **mark}))
     held = (await _source_support(runner, ns, source_id, head, candidates))[1] if restated else active
-    counts = {rid: len({r["source_id"] for r in support.get(rid, []) if held(r)}) for rid in candidates}
+    counts = {
+        rid: len({r["source_id"] for r in support.get(rid, []) if held(r) and not is_hand(r)}) for rid in candidates
+    }
     if keep is not None and any(row["id"] == keep and row.get("replaced_by") is not None for row in rows):
         revived = await _version_targets(runner, ns, source_id, keep)
         await _drop_witnesses(runner, ns, revived)

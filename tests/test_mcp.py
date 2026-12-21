@@ -1092,7 +1092,7 @@ def test_insert_tools_send_ids_and_counts_unless_full_result(server):
 @needs_mcp
 def test_insert_text_cuts_the_source_diff_and_counts_it(server):
     facts = _people_at_missing_companies(srv.DEFAULT_PAGE_LIMIT + 5)
-    run(server.call_tool("insert_facts", {"facts": facts, "placeholders": True}))
+    run(server.call_tool("insert_facts", {"facts": facts, "placeholders": True, "source_id": "staff"}))
     added = run(server.call_tool("insert_text", {"text": "staff list", "source_id": "staff", "facts": facts}))
     assert added.structured_content["counts"]["relations"] == srv.DEFAULT_PAGE_LIMIT + 5
     args = {"text": "nobody", "source_id": "staff", "replace_source": True, "facts": {"entities": []}}

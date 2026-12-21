@@ -404,3 +404,174 @@ def test_a_preference_retire_cut_off_before_restore_keeps_retirement_time(monkey
     assert restored is not None
     assert restored.event_time == t1
     assert "prefers Acme" in run(g.retrieve("Ann", as_of=between)).context
+
+
+def _forget(g, source: str, way: str):
+    if way == "erase":
+        plan = run(g.sources.erase(source, dry_run=True))
+        done = run(g.sources.erase(source))
+        assert plan.erased == done.erased
+        return done
+    if way == "edit":
+        facts = {"entities": PEOPLE[:1]}
+        return run(g.insert.text(f"{source} says nothing.", source_id=source, facts=facts, replace_source=True))
+    return run(g.sources.retire(source)) if way == "retire" else run(g.insert.sync({source: ""}))
+
+
+def _held(g) -> tuple[int, int, int]:
+    current, stored = (len(run(g.relations.list(include_invalidated=every)).items) for every in (False, True))
+    return current, stored, len(run(g.entities.list()).items)
+
+
+def _state(g, source: str | None, properties: dict | None = None):
+    facts = {"entities": PEOPLE[:2], "relations": [{**WORKS, "properties": properties or {}}]}
+    if source is None:
+        return run(g.insert.facts(facts))
+    return run(g.insert.text(f"{source}: Ann works at Acme.", source_id=source, facts=facts))
+
+
+async def _write_as_before(g):
+    rows = await _ops.evidence_of(g.store, g.namespace, [relation_id(**WORKS), "person:ann", "company:acme"])
+    for row in (row for held in rows.values() for row in held):
+        if _ops.is_hand(row):
+            await g.store.delete_nodes(g.namespace, _ops.L_EVIDENCE, [row["id"]])
+        else:
+            await g.store.upsert_node(g.namespace, _ops.L_EVIDENCE, row["id"], {**row, "tracked": None})
+
+
+@pytest.mark.parametrize("way", ["erase", "retire", "edit", "sync"])
+@pytest.mark.parametrize("order", [(None, "crm"), ("crm", None)])
+def test_a_relation_written_by_hand_outlives_a_source_that_states_it(way, order):
+    g = fresh_graph("sources-hand")
+    for source in order:
+        _state(g, source)
+    works = relation_id(**WORKS)
+    assert [e.source_id for e in run(g.relations.evidence(works)).items] == ["crm"]
+    assert run(g.relations.get(works)).source_count == 1
+    warnings = [w.code for w in _forget(g, "crm", way).warnings]
+    assert (_held(g), warnings) == ((1, 1, 2), [])
+    kept = run(g.relations.get(works))
+    assert (kept.source_count, kept.revision) == (0, 1)
+    assert "[unsourced]" in run(g.retrieve(entity_ids=["person:ann"])).context
+
+
+def test_a_relation_written_by_hand_after_its_source_went_counts_no_source():
+    g = fresh_graph("sources-hand-again")
+    _state(g, "crm")
+    run(g.sources.retire("crm"))
+    _state(g, None)
+    assert run(g.relations.get(relation_id(**WORKS))).source_count == 0
+    run(g.sources.erase("crm"))
+    assert _held(g) == (1, 1, 2)
+
+
+@pytest.mark.parametrize("way", ["erase", "retire"])
+def test_a_relation_only_sources_state_goes_with_the_last_of_them(way):
+    g = fresh_graph("sources-only")
+    _state(g, "crm")
+    _state(g, "wiki")
+    _forget(g, "crm", way)
+    assert _held(g) == (1, 1, 2)
+    _forget(g, "wiki", way)
+    assert _held(g) == ((0, 0, 0) if way == "erase" else (0, 1, 2))
+
+
+def test_erase_keeps_the_values_written_by_hand():
+    g = fresh_graph("sources-hand-values")
+    works = relation_id(**WORKS)
+    _state(g, None, {"role": "engineer", "level": 1})
+    _state(g, "crm", {"role": "manager", "level": 1, "desk": "4"})
+    run(g.relations.update(works, set_properties={"team": "core"}))
+    _state(g, "wiki", {"team": "core"})
+    run(g.entities.update("person:ann", properties={"email": "ann@acme.example"}))
+    ann = {**PEOPLE[0], "aliases": ["Annie"], "properties": {"email": "ann@acme.example", "city": "Oslo"}}
+    run(g.insert.text("Annie lives in Oslo.", source_id="hr", facts={"entities": [ann]}))
+    for source in ("crm", "wiki", "hr"):
+        run(g.sources.erase(source))
+    assert run(g.relations.get(works)).properties == {"role": "engineer", "level": 1, "team": "core"}
+    kept = run(g.entities.get("person:ann"))
+    assert (kept.properties, kept.aliases, kept.source_count) == ({"email": "ann@acme.example"}, [], 0)
+
+
+def test_a_relation_ended_by_hand_does_not_come_back_when_a_source_that_restated_it_goes():
+    g = fresh_graph("sources-hand-ended")
+    _state(g, None)
+    _state(g, "crm")
+    run(g.relations.end(relation_id(**WORKS)))
+    _state(g, "wiki")
+    assert _held(g) == (1, 1, 2)
+    run(g.sources.erase("wiki"))
+    run(g.sources.erase("crm"))
+    assert _held(g) == (0, 1, 2)
+
+
+def test_a_preference_and_decision_written_by_hand_outlive_an_erased_source():
+    g = fresh_graph("sources-hand-memory")
+    liked = {"subject_entity": "person:ann", "key": "company", "value_entity": "company:acme"}
+    facts = {"entities": PEOPLE[:2], "preferences": [liked], "decisions": [{"title": "Join Acme"}]}
+
+    def kept():
+        return len(run(g.preferences.list()).items), [d.status for d in run(g.decisions.list()).items]
+
+    run(g.insert.facts(facts))
+    for source in ("crm", "wiki"):
+        run(g.insert.text(f"{source}: Ann likes Acme.", source_id=source, facts=facts))
+    for source in ("crm", "wiki"):
+        run(g.sources.erase(source))
+    assert kept() == (1, ["completed"])
+    g = fresh_graph("sources-only-memory")
+    for source in ("crm", "wiki"):
+        run(g.insert.text(f"{source}: Ann likes Acme.", source_id=source, facts=facts))
+    run(g.sources.erase("crm"))
+    assert kept() == (1, ["completed"])
+    run(g.sources.erase("wiki"))
+    assert kept() == (0, [])
+
+
+@pytest.mark.parametrize("hand", ["api", "gateway"])
+def test_a_merge_and_its_unmerge_keep_apart_what_a_hand_and_a_source_wrote(hand):
+    g = fresh_graph("sources-hand-merge")
+    sourced = "gateway" if hand == "api" else "api"
+
+    def uses(name):
+        entities = [{"type": "Service", "name": name}, {"type": "Database", "name": "Postgres"}]
+        relation = {"from_entity": f"service:{name}", "type": "USES", "to_entity": "database:postgres"}
+        return {"entities": entities, "relations": [relation]}
+
+    run(g.insert.facts(uses(hand)))
+    run(g.insert.text(f"The {sourced} uses Postgres.", source_id="crm", facts=uses(sourced)))
+    [merge] = run(g.entities.merge("service:api", "service:gateway")).merges
+    assert [r.source_count for r in run(g.relations.list()).items] == [1]
+    run(g.entities.unmerge(merge.id))
+    counts = {r.from_entity: r.source_count for r in run(g.relations.list()).items}
+    assert counts == {f"service:{hand}": 0, f"service:{sourced}": 1}
+    run(g.entities.merge("service:api", "service:gateway"))
+    run(g.sources.erase("crm"))
+    assert [r.from_entity for r in run(g.relations.list()).items] == ["service:api"]
+
+
+@pytest.mark.parametrize("way", ["erase", "retire", "edit"])
+def test_a_store_without_records_of_hand_writes_tells_them_by_time(way):
+    for order, hand in (((None, "crm"), True), (("crm", "wiki"), False)):
+        g = fresh_graph("sources-old")
+        for source in order:
+            _state(g, source, {"role": "engineer"})
+        run(_write_as_before(g))
+        for source in order:
+            if source is not None:
+                _forget(g, source, way)
+        assert _held(g) == ((1, 1, 2) if hand else (0, 0, 0) if way == "erase" else (0, 1, 2))
+        if hand:
+            assert run(g.relations.get(relation_id(**WORKS))).properties == {"role": "engineer"}
+
+
+def test_a_snapshot_keeps_the_record_of_a_hand_write_and_exported_facts_leave_it_out():
+    g = fresh_graph("sources-hand-snapshot")
+    _state(g, "crm")
+    _state(g, None)
+    [works] = run(g.export_facts()).relations
+    assert [e.source_id for e in works.evidence] == ["crm"]
+    copy = fresh_graph("sources-hand-copy")
+    run(copy.import_snapshot(run(g.export_snapshot())))
+    run(copy.sources.erase("crm"))
+    assert _held(copy) == (1, 1, 2)

@@ -2800,9 +2800,16 @@ export async function mergeEntities(
   };
   const rowsOf = (target: string): Promise<Props[]> => ops.nodesWhere(runner, ns, L_EVIDENCE, "target_id", [target]);
   const raw = new Map<string, Props[]>();
-  for (const r of current) raw.set(r.id, await rowsOf(r.id));
+  await ops.settleHand(runner, ns, await ops.evidenceRowsOf(runner, ns, [...current.map((r) => r.id), absorbedId]));
+  for (const r of current) {
+    const rows = await rowsOf(r.id);
+    raw.set(r.id, rows.length ? rows : [ops.handRow(r.properties)]);
+  }
   const evidence = new Map([...raw].map(([rid, rows]) => [rid, rows.map(decodeEvidence)] as const));
   const own = await rowsOf(absorbedId);
+  if (!own.length && !absorbed.placeholder) {
+    own.push(ops.handRow(absorbed.properties, [...absorbed.aliases, absorbed.name]));
+  }
   const rids = ops.dedupList(edges.map((e) => e.props.id as string));
 
   const candidate = parseOrThrow(
@@ -2839,8 +2846,9 @@ export async function mergeEntities(
   );
   for (const [rw] of held) {
     const rid = ridOf(parseOrThrow(RelationInput, rw.original, "relation"));
-    rw.evidence = evidence.get(rid)!;
-    const vias = raw.get(rid)!.map(ops.evidenceVia);
+    const rows = raw.get(rid)!.filter((row) => "id" in row);
+    rw.evidence = rows.map(decodeEvidence);
+    const vias = rows.map(ops.evidenceVia);
     rw.evidence_via = vias.some((v) => !isDirect(v)) ? vias : [];
     evidence.delete(rid);
     raw.delete(rid);
@@ -3159,7 +3167,7 @@ async function partRetired(
   const props: Props = { ...last.props };
   if (!carried(last) && !props.invalidated_at) props.is_current = true;
   if ("source_count" in props) {
-    const sources = new Set(out.carried.map((row) => row.source_id)).size;
+    const sources = new Set(out.carried.filter((row) => !ops.isHand(row)).map((row) => row.source_id)).size;
     props.source_count = Math.min(Number(props.source_count), sources);
     const count = (await ops.liveSources(runner, ns, out.stated)).get(rw.id)?.size ?? 0;
     out.stay = [...out.stay.slice(0, -1), { ...newest, props: { ...newest.props, source_count: count } }];
@@ -3493,7 +3501,7 @@ const without = (entry: string, mergeId: string): string =>
 /**
  * Split a relation's evidence between the statement one rewrite carried onto it and the ones that stay.
  *
- * Each row lists the statements that wrote it (see ops.evidenceVia). The rewrite's statement moves with the merge, minus that merge's id, so a row another merge also carried keeps that merge on its new relation, and a row an earlier merge moved before this one keeps that merge. Every other statement, stated directly, by another merge, or by another rewrite of this one, stays, so a row both kinds wrote is on both relations.
+ * Each row lists the statements that wrote it (see ops.evidenceVia). The rewrite's statement moves with the merge, minus that merge's id, so a row another merge also carried keeps that merge on its new relation, and a row an earlier merge moved before this one keeps that merge. Every other statement, stated directly, by another merge, or by another rewrite of this one, stays, so a row both kinds wrote is on both relations. The record of a hand write moves with any statement this merge carried, since a retype since then changes the rewrite's statement.
  *
  * @param rows (Props[]): the relation's stored evidence rows.
  * @param statement (string): the rewrite's statement, from statementOf.
@@ -3505,7 +3513,8 @@ function splitEvidence(rows: Props[], statement: string, mergeId: string, earlie
   const out: Split = { carried: [], changed: [], emptied: [], sources: new Set() };
   for (const row of rows) {
     const statements = ops.evidenceVia(row);
-    const hit = statements.filter((s) => carries(s, statement, earlier));
+    const hand = ops.isHand(row);
+    const hit = statements.filter((s) => carries(s, statement, earlier) || (hand && s.split(" ").includes(mergeId)));
     const rest = statements.filter((s) => !hit.includes(s));
     if (hit.length) {
       out.carried.push([
@@ -3535,8 +3544,9 @@ function splitEvidence(rows: Props[], statement: string, mergeId: string, earlie
 async function leaveEvidence(runner: Runner, ns: string, relationId: string, split: Split): Promise<void> {
   await ops.dropWitnesses(runner, ns, [relationId]);
   const edge = await runner.getCurrentEdge(ns, relationId);
-  if (edge !== null && edge.props.source_count !== split.sources.size) {
-    await runner.updateCurrentEdge(ns, relationId, { source_count: split.sources.size });
+  const count = [...split.sources].filter((id) => id !== ops.HAND.source_id).length;
+  if (edge !== null && edge.props.source_count !== count) {
+    await runner.updateCurrentEdge(ns, relationId, { source_count: count });
   }
   await writeSplit(runner, ns, split);
 }
@@ -3574,8 +3584,9 @@ async function writeSplit(runner: Runner, ns: string, split: Split): Promise<voi
 async function leaveEntityEvidence(runner: Runner, ns: string, entityId: string, split: Split): Promise<void> {
   await ops.dropWitnesses(runner, ns, [entityId]);
   const props = await runner.getNode(ns, L_ENTITY, entityId);
-  if (props !== null && props.source_count !== split.sources.size) {
-    await runner.upsertNodes(ns, L_ENTITY, [[entityId, { ...props, source_count: split.sources.size }]], {
+  const count = [...split.sources].filter((id) => id !== ops.HAND.source_id).length;
+  if (props !== null && props.source_count !== count) {
+    await runner.upsertNodes(ns, L_ENTITY, [[entityId, { ...props, source_count: count }]], {
       extra_label: props.type as string,
     });
   }

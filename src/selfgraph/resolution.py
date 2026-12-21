@@ -2222,9 +2222,12 @@ async def merge_entities(
             for d in traces
         ],
     )
-    raw = {r.id: await _evidence_rows(runner, ns, r.id) for r in current}
+    await _ops.settle_hand(runner, ns, await _ops.evidence_of(runner, ns, [*(r.id for r in current), absorbed_id]))
+    raw = {r.id: await _evidence_rows(runner, ns, r.id) or [_ops.hand_row(r.properties)] for r in current}
     evidence = {rid: [decode_evidence(row) for row in rows] for rid, rows in raw.items()}
     own_rows = await _evidence_rows(runner, ns, absorbed_id)
+    if not own_rows and not absorbed.placeholder:
+        own_rows = [_ops.hand_row(absorbed.properties, [*absorbed.aliases, absorbed.name])]
     rids = _ops._dedup_list(e["props"]["id"] for e in edges)
 
     candidate = EntityInput(**absorbed.model_dump(include={"type", "name", "aliases", "external_ids", "properties"}))
@@ -2252,7 +2255,8 @@ async def merge_entities(
     )
     for rw, _ in held:
         rid = _rid_of(RelationInput.model_validate(rw.original))
-        rw.evidence, vias = evidence.pop(rid), [_ops.evidence_via(row) for row in raw.pop(rid)]
+        rows = [row for row in raw.pop(rid) if "id" in row]
+        rw.evidence, vias = evidence.pop(rid)[: len(rows)], [_ops.evidence_via(row) for row in rows]
         rw.evidence_via = vias if any(v != [_ops.DIRECT] for v in vias) else []
     merge.rewrites.extend(rw for rw, _ in [*retired, *stances_retired])
     records = await save_merges(
@@ -2821,7 +2825,8 @@ async def _part_retired(runner: Any, ns: str, rw: MergeRewrite, versions: list[d
     if not carried(last) and not props.get("invalidated_at"):
         props["is_current"] = True
     if "source_count" in props:
-        props["source_count"] = min(props["source_count"], len({row["source_id"] for row in out.carried}))
+        sources = {row["source_id"] for row in out.carried if not _ops.is_hand(row)}
+        props["source_count"] = min(props["source_count"], len(sources))
         live = await _ops._live_sources(runner, ns, out.stated)
         count = len(live.get(rw.id, ()))
         out.stay = [*out.stay[:-1], {**newest, "props": {**newest["props"], "source_count": count}}]
@@ -3120,7 +3125,8 @@ def _split_evidence(rows: list[dict[str, Any]], statement: str, merge_id: str, e
     Each row lists the statements that wrote it (see _ops.evidence_via). The rewrite's statement moves with the
     merge, minus that merge's id, so a row another merge also carried keeps that merge on its new relation, and a row
     an earlier merge moved before this one keeps that merge. Every other statement, stated directly, by another
-    merge, or by another rewrite of this one, stays, so a row both kinds wrote is on both relations.
+    merge, or by another rewrite of this one, stays, so a row both kinds wrote is on both relations. The record of a
+    hand write moves with any statement this merge carried, since a retype since then changes the rewrite's statement.
 
     @param rows (list[dict[str, Any]]): the relation's stored evidence rows.
     @param statement (str): the rewrite's statement, from _statement_of.
@@ -3132,7 +3138,8 @@ def _split_evidence(rows: list[dict[str, Any]], statement: str, merge_id: str, e
     out = _Split()
     for row in rows:
         statements = _ops.evidence_via(row)
-        hit = [s for s in statements if _carries(s, statement, earlier)]
+        hand = _ops.is_hand(row)
+        hit = [s for s in statements if _carries(s, statement, earlier) or (hand and merge_id in s.split())]
         rest = [s for s in statements if s not in hit]
         if hit:
             back = _ops._dedup_list(_ops.via_of(m for m in s.split() if m != merge_id) for s in hit)
@@ -3160,8 +3167,9 @@ async def _leave_evidence(runner: Any, ns: str, relation_id: str, split: _Split)
     """
     await _ops._drop_witnesses(runner, ns, [relation_id])
     edge = await runner.get_current_edge(ns, relation_id)
-    if edge is not None and edge["props"].get("source_count") != len(split.sources):
-        await runner.update_current_edge(ns, relation_id, {"source_count": len(split.sources)})
+    count = len(split.sources - {_ops.HAND.source_id})
+    if edge is not None and edge["props"].get("source_count") != count:
+        await runner.update_current_edge(ns, relation_id, {"source_count": count})
     await _write_split(runner, ns, split)
 
 
@@ -3194,9 +3202,10 @@ async def _leave_entity_evidence(runner: Any, ns: str, entity_id: str, split: _S
     """
     await _ops._drop_witnesses(runner, ns, [entity_id])
     props = await runner.get_node(ns, L_ENTITY, entity_id)
-    if props is not None and props.get("source_count") != len(split.sources):
+    count = len(split.sources - {_ops.HAND.source_id})
+    if props is not None and props.get("source_count") != count:
         await runner.upsert_nodes(
-            ns, L_ENTITY, [(entity_id, {**props, "source_count": len(split.sources)})], extra_label=props["type"]
+            ns, L_ENTITY, [(entity_id, {**props, "source_count": count})], extra_label=props["type"]
         )
     await _write_split(runner, ns, split)
 
