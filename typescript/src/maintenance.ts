@@ -1474,8 +1474,18 @@ export async function migrateAttributes(
     L_ENTITY,
     planned.map((p) => p.row),
   );
-  const edits = planned.map((p) => [p.id, { properties: p.updates, remove_properties: p.removes }] as const);
-  await ops.editHand(runner, ns, new Map(edits));
+  if (action === "rename") {
+    await ops.renameStated(
+      runner,
+      ns,
+      planned.map((p) => p.id),
+      fromKey!,
+      toKey!,
+    );
+  } else {
+    const edits = planned.map((p) => [p.id, { properties: p.updates, remove_properties: p.removes }] as const);
+    await ops.editHand(runner, ns, new Map(edits));
+  }
   for (const p of planned) {
     await ops.preserveEntityWrites(runner, ns, [[p.id, { properties: p.updates, remove_properties: p.removes }]]);
     await runner.upsertNode(ns, L_ENTITY, p.id, p.row[1], { extra_label: p.type });

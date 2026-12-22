@@ -685,3 +685,29 @@ def test_a_renamed_attribute_written_by_hand_outlives_a_source_that_states_it():
     for source in ("crm", "wiki"):
         run(g.sources.erase(source))
     assert run(g.entities.get("person:ann")).properties == {"role": "cto"}
+
+
+@pytest.mark.parametrize("first", [None, "hr"])
+def test_a_renamed_attribute_goes_back_to_the_value_each_writer_gave(first):
+    g = fresh_graph("sources-rename")
+
+    def titled(source, **properties):
+        run(g.insert.facts({"entities": [{**PEOPLE[0], "properties": properties}]}, source_id=source))
+
+    titled(first, title="cto", role="old")
+    run(g.entities.update("person:ann", remove_properties=["role"]))
+    titled("crm", title="ceo")
+    run(g.maintenance.migrate_attributes("Person", "rename", from_key="title", to_key="role", dry_run=False))
+    run(g.sources.erase("crm"))
+    assert run(g.entities.get("person:ann")).properties == {"role": "cto"}
+    assert '"ceo"' not in str([row.model_dump() for row in run(g.export_snapshot())])
+
+
+def test_an_erased_source_gives_back_the_newest_value_and_not_an_older_hand_write():
+    g = fresh_graph("sources-newest")
+    names = [f"n{i}" for i in range(12)]
+    for source, city in ((None, "Rome"), ("crm", "Oslo"), ("wiki", "Bonn")):
+        entities = [{"type": "Person", "name": name, "properties": {"city": city}} for name in names]
+        run(g.insert.facts({"entities": entities}, source_id=source))
+    run(g.sources.erase("wiki"))
+    assert {e.properties["city"] for e in run(g.entities.list()).items} == {"Oslo"}

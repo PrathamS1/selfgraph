@@ -4254,8 +4254,8 @@ export async function unmerge(
       gone.push(...(await ops.relationEdges(runner, ns, rw.id)).slice(-1));
       const earliest = new Date(Math.min(...versions.map((v) => v.created_at.getTime())));
       await ops.clearPendingTombstones(runner, ns, "relation", new Map([[rw.id, earliest]]));
-      await runner.deleteEdges(ns, rw.id);
       await ops.deleteEvidence(runner, ns, rw.id);
+      await runner.deleteEdges(ns, rw.id);
       deleted.set(rw.id, rel!.id);
     }
     const withdrawn = latest !== undefined && !latest.is_current && !existed;

@@ -296,6 +296,35 @@ function suite(spec: StoreSpec): void {
     for (const source of ["crm", "wiki"]) await g.sources.erase(source);
     expect((await g.entities.get("person:ann"))!.properties).toEqual({ role: "cto" });
   });
+
+  it.each([null, "hr"])("a renamed attribute goes back to the value each writer gave (%s)", async (first) => {
+    const g = open();
+    const titled = (source: string | null, properties: Record<string, string>) =>
+      g.insert.facts({ entities: [{ ...PEOPLE[0]!, properties }] }, source === null ? {} : { source_id: source });
+    await titled(first, { title: "cto", role: "old" });
+    await g.entities.update("person:ann", { remove_properties: ["role"] });
+    await titled("crm", { title: "ceo" });
+    await g.maintenance.migrateAttributes("Person", "rename", { from_key: "title", to_key: "role", dry_run: false });
+    await g.sources.erase("crm");
+    expect((await g.entities.get("person:ann"))!.properties).toEqual({ role: "cto" });
+    expect(JSON.stringify(await g.exportSnapshot())).not.toContain("ceo");
+  });
+
+  it("an erased source gives back the newest value and not an older hand write", async () => {
+    const g = open();
+    const names = Array.from({ length: 12 }, (_, i) => `n${i}`);
+    for (const [source, city] of [
+      [null, "Rome"],
+      ["crm", "Oslo"],
+      ["wiki", "Bonn"],
+    ] as const) {
+      const entities = names.map((name) => ({ type: "Person", name, properties: { city } }));
+      await g.insert.facts({ entities }, source === null ? {} : { source_id: source });
+      await new Promise((done) => setTimeout(done, 5));
+    }
+    await g.sources.erase("wiki");
+    expect(new Set((await g.entities.list()).items.map((e) => e.properties.city))).toEqual(new Set(["Oslo"]));
+  });
 }
 
 await forEachStore("hand writes", suite);

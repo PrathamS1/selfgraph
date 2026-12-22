@@ -3834,8 +3834,8 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
             touching = await _ops._traces_touching_relations(runner, ns, [rw.id])
             gone.append(await _ops._newest_edge(runner, ns, rw.id, _ops._is_relation_type))
             await _ops.clear_pending_tombstones(runner, ns, "relation", {rw.id: min(v.created_at for v in versions)})
-            await runner.delete_edges(ns, rw.id)
             await _ops._delete_evidence(runner, ns, rw.id)
+            await runner.delete_edges(ns, rw.id)
             deleted[rw.id] = rel.id
         withdrawn = versions and not versions[0].is_current and not existed
         if withdrawn and await _stays_retired(runner, ns, versions[0]):

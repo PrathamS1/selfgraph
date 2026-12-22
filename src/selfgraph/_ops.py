@@ -989,6 +989,29 @@ async def edit_hand(runner: Any, ns: str, edits: Mapping[str, Mapping[str, Any]]
         await runner.upsert_nodes(ns, L_EVIDENCE, changed)
 
 
+async def rename_stated(runner: Any, ns: str, targets: list[str], old: str, new: str) -> None:
+    """Give each evidence record of some entities its own value of a renamed property under the new key.
+
+    A source's record keeps the old key too, so erase still finds what the source wrote in earlier property sets.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param targets (list[str]): the entity ids.
+    @param old (str): the key renamed.
+    @param new (str): the new key, which takes the place of a value the record still holds for it.
+    @return (None): nothing.
+    """
+    changed = []
+    for row in await _nodes_where(runner, ns, L_EVIDENCE, "target_id", targets):
+        values = evidence_values(row)
+        props = dict(values.get("properties", {}))
+        if old in props:
+            props[new] = props.pop(old) if is_hand(row) else props[old]
+            changed.append((row["id"], {**row, "values_json": _dumps({**values, "properties": props})}))
+    for batch in _batches(changed):
+        await runner.upsert_nodes(ns, L_EVIDENCE, batch)
+
+
 async def stored_embeddings(runner: Any, ns: str, keys: Mapping[str, str], size: int) -> dict[str, list[float]]:
     """Read the stored vectors of entities whose embedded text and model are unchanged and whose length matches.
 
@@ -1193,7 +1216,7 @@ def _add_hand_writes(
     bare: set[str],
     unbacked: set[str],
     stored_props: Mapping[str, Mapping[str, Any]],
-) -> None:
+) -> dict[str, str]:
     """Add the record of the hand write behind each stored target that gets its first evidence, and drop the ones
     that a target with no evidence implies. One with no evidence but a source count is what a source's write stopped
     before its evidence left, not a hand write.
@@ -1203,8 +1226,9 @@ def _add_hand_writes(
     @param bare (set[str]): the stored targets with no evidence.
     @param unbacked (set[str]): the targets with no evidence, stored or new.
     @param stored_props (Mapping[str, Mapping[str, Any]]): the stored properties by target id.
-    @return (None): nothing.
+    @return (dict[str, str]): when each hand write added was made, by record id, so a later source's value is newer.
     """
+    made = {}
     backed = {t for t, ev, statements in pending.values() if ev != HAND or list(statements) != [DIRECT]}
     for target in sorted(unbacked & {t for t, *_ in pending.values()}):
         if target not in backed:
@@ -1214,6 +1238,8 @@ def _add_hand_writes(
             evid = _hand_id(target, record)
             pending.setdefault(evid, (target, record, {}))[2].setdefault(DIRECT)
             gave[evid] = _add_values(_hand_values(props), gave.get(evid, {}))
+            made[evid] = props["created_at"]
+    return made
 
 
 async def _plan_evidence(
@@ -1287,7 +1313,7 @@ async def _plan_evidence(
         )
     if callable(stored_props):
         stored_props = await stored_props() if bare else {}
-    _add_hand_writes(pending, gave, bare, bare | new_targets, stored_props or {})
+    made = _add_hand_writes(pending, gave, bare, bare | new_targets, stored_props or {})
     records: list[tuple[str, dict]] = []
     counts: dict[str, int] = {}
     added: dict[str, list[str]] = {}
@@ -1310,6 +1336,8 @@ async def _plan_evidence(
         props.update(_values_props(gave.get(evid, {})))
         if lower(target.partition(":")[0]) not in ("preference", "decision"):
             props["tracked"] = True
+        if evid in made:
+            props["created_at"] = made[evid]
         records.append((evid, props))
         if hand:
             continue

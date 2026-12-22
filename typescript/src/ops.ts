@@ -888,6 +888,37 @@ interface HandEdit {
 }
 
 /**
+ * Give each evidence record of some entities its own value of a renamed property under the new key.
+ *
+ * A source's record keeps the old key too, so erase still finds what the source wrote in earlier property sets.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param targets (readonly string[]): the entity ids.
+ * @param from (string): the key renamed.
+ * @param to (string): the new key, which takes the place of a value the record still holds for it.
+ * @return (Promise<void>): nothing.
+ */
+export async function renameStated(
+  runner: Runner,
+  ns: string,
+  targets: readonly string[],
+  from: string,
+  to: string,
+): Promise<void> {
+  const changed: NodeRow[] = [];
+  for (const row of await nodesWhere(runner, ns, L_EVIDENCE, "target_id", targets)) {
+    const values = evidenceValues(row);
+    const props = new Map(Object.entries(values.properties ?? {}));
+    if (!props.has(from)) continue;
+    props.set(to, props.get(from)!);
+    if (isHand(row)) props.delete(from);
+    changed.push([idOf(row), { ...row, values_json: dumps({ ...values, properties: Object.fromEntries(props) }) }]);
+  }
+  for (const batch of batches(changed)) await runner.upsertNodes(ns, L_EVIDENCE, batch);
+}
+
+/**
  * Apply hand updates to the values the record of a hand write keeps, for the targets that have one.
  *
  * @param runner (Runner): the graph runner.
@@ -1124,7 +1155,7 @@ type PendingEvidence = Map<string, readonly [string, Evidence, Set<string>]>;
  * @param bare (ReadonlySet<string>): the stored targets with no evidence.
  * @param newTargets (ReadonlySet<string>): the targets not stored yet.
  * @param storedProps (ReadonlyMap<string, Props>): the stored properties by target id.
- * @return (void): nothing.
+ * @return (Map<string, string>): when each hand write added was made, by record id, so a later source's value is newer.
  */
 function addHandWrites(
   pending: PendingEvidence,
@@ -1132,7 +1163,8 @@ function addHandWrites(
   bare: ReadonlySet<string>,
   newTargets: ReadonlySet<string>,
   storedProps: ReadonlyMap<string, Props>,
-): void {
+): Map<string, string> {
+  const made = new Map<string, string>();
   const backed = new Set<string>();
   for (const [target, ev, statements] of pending.values()) {
     if (ev.source_version !== HAND.source_version || statements.size !== 1 || !statements.has(DIRECT))
@@ -1147,8 +1179,10 @@ function addHandWrites(
       const evid = handId(target, record);
       pending.set(evid, [target, record, new Set([...(pending.get(evid)?.[2] ?? []), DIRECT])]);
       gave.set(evid, addValues(handValues(props), gave.get(evid) ?? {}));
+      made.set(evid, props.created_at as string);
     }
   }
+  return made;
 }
 
 /**
@@ -1209,7 +1243,7 @@ async function planEvidence(
         )
       : [new Map<string, Set<string>>(), new Map<string, number>(), new Set<string>()];
   const props = typeof storedProps !== "function" ? storedProps : bare.size ? await storedProps() : new Map();
-  addHandWrites(pending, gave, bare, newTargets, props);
+  const made = addHandWrites(pending, gave, bare, newTargets, props);
   const records: NodeRow[] = [];
   const counts = new Map<string, number>();
   const added = new Map<string, string[]>();
@@ -1233,6 +1267,7 @@ async function planEvidence(
     if (statements.size !== 1 || !statements.has(DIRECT)) props.via = [...statements];
     Object.assign(props, valuesProps(gave.get(evid) ?? {}));
     if (!["preference", "decision"].includes(lower(target.split(":", 1)[0]!))) props.tracked = true;
+    if (made.has(evid)) props.created_at = made.get(evid)!;
     records.push([evid, props]);
     if (isHand(ev)) continue;
     added.set(target, [...(added.get(target) ?? []), evid]);

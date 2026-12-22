@@ -1284,7 +1284,10 @@ async def migrate_attributes(
     if result.conflicts:
         raise ConflictError("Entity", result.conflicts[0])
     await _ops._precheck_nodes(runner, ns, L_ENTITY, [(eid, encoded) for eid, _, _, encoded, _ in planned])
-    await _ops.edit_hand(runner, ns, {e: {"properties": u, "remove_properties": x} for e, u, x, *_ in planned})
+    if action == "rename" and from_key is not None and to_key is not None:
+        await _ops.rename_stated(runner, ns, [eid for eid, *_ in planned], from_key, to_key)
+    else:
+        await _ops.edit_hand(runner, ns, {e: {"properties": u, "remove_properties": x} for e, u, x, *_ in planned})
     for eid, updates, removes, encoded, etype in planned:
         await _ops.preserve_entity_writes(runner, ns, [(eid, {"properties": updates, "remove_properties": removes})])
         await runner.upsert_node(ns, L_ENTITY, eid, encoded, extra_label=etype)
