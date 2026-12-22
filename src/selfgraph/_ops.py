@@ -1184,7 +1184,8 @@ def _add_hand_writes(
     stored_props: Mapping[str, Mapping[str, Any]],
 ) -> set[str]:
     """Add the record of the hand write behind each stored target that gets its first evidence, and drop the ones
-    that a target with no evidence implies.
+    that a target with no evidence implies. One with no evidence but a source count is what a source's write stopped
+    before its evidence left, not a hand write.
 
     @param pending (dict[str, tuple[str, Evidence, dict[str, None]]]): the evidence to record by id, updated in place.
     @param gave (dict[str, dict[str, Any]]): each record's stated values by id, updated in place.
@@ -1199,8 +1200,7 @@ def _add_hand_writes(
         evid = _hand_id(target)
         if target not in backed:
             del pending[evid]
-        elif target in bare and target in stored_props:
-            props = stored_props[target]
+        elif target in bare and (props := stored_props.get(target)) and not props.get("source_count"):
             if evid not in pending and props.get("invalidated_at") and not props.get("invalidated_by"):
                 ended.add(target)
             pending.setdefault(evid, (target, HAND, {}))[2].setdefault(DIRECT)
@@ -1218,7 +1218,7 @@ async def _plan_evidence(
     held: Mapping[str, int] | None = None,
     count: bool = True,
     values: Sequence[Mapping[str, Any]] | None = None,
-    stored_props: Mapping[str, Mapping[str, Any]] | None = None,
+    stored_props: Mapping[str, Any] | Callable[[], Awaitable[Mapping[str, Any]]] | None = None,
 ) -> tuple[list[tuple[str, dict]], dict[str, int]]:
     """Find which evidence records are not stored yet and how many distinct sources each target then holds.
 
@@ -1248,8 +1248,9 @@ async def _plan_evidence(
     @param count (bool): count sources; False skips the reads for a caller that stores no count.
     @param values (Sequence[Mapping[str, Any]] | None): each item's stated values, as stated_values gives them; None
         for none.
-    @param stored_props (Mapping[str, Mapping[str, Any]] | None): the properties of the stored entities and relation
-        versions among the targets, placeholders left out, to record a hand write from.
+    @param stored_props (Mapping[str, Any] | Callable | None): the properties of the stored entities and
+        relation versions among the targets, placeholders left out, to record a hand write from, or a function that
+        reads them, called only when a target has no evidence.
     @return (tuple[list[tuple[str, dict]], dict[str, int]]): the records to write, and the source count of each target
         that gains a source or the record of a hand write, since a retired relation it states again keeps an old one.
     """
@@ -1276,6 +1277,8 @@ async def _plan_evidence(
             _dedup_list(pending[evid][1].source_id for evid in unstored),
             held or {},
         )
+    if callable(stored_props):
+        stored_props = await stored_props() if bare else {}
     ended = _add_hand_writes(pending, gave, bare, bare | new_targets, stored_props or {})
     records: list[tuple[str, dict]] = []
     counts: dict[str, int] = {}
@@ -1337,6 +1340,19 @@ async def record_evidence(
         runner, ns, [(t, ev) for t in targets for ev in evidence], new_targets=set(), count=False
     )
     await _write_evidence(runner, ns, records, known)
+
+
+async def _write_hand(runner: Any, ns: str, records: list[tuple[str, dict]], known: datetime) -> list[tuple[str, dict]]:
+    """Write the records of hand writes, before the source counts that would hide them from a retry.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param records (list[tuple[str, dict]]): the evidence ids and properties to write.
+    @param known (datetime): the write's timestamp.
+    @return (list[tuple[str, dict]]): the other records, to write last.
+    """
+    await _write_evidence(runner, ns, [r for r in records if is_hand(r[1])], known)
+    return [r for r in records if not is_hand(r[1])]
 
 
 async def _write_evidence(runner: Any, ns: str, records: list[tuple[str, dict]], known: datetime) -> None:
@@ -1953,6 +1969,7 @@ async def upsert_entities(
     for eid, props in writes.items():
         if eid in stored and props["type"] != stored[eid].type:
             await runner.remove_node_label(ns, L_ENTITY, eid, stored[eid].type)
+    records = await _write_hand(runner, ns, records, created_at)
     by_type: dict[str, list[tuple[str, dict]]] = {}
     for eid, props in writes.items():
         by_type.setdefault(props["type"], []).append((eid, props))
@@ -4725,6 +4742,7 @@ async def upsert_relations(
     await _precheck_edges(runner, ns, L_ENTITY, L_ENTITY, rows)
     if not dry_run:
         await schedule(runner, ns, [{"event_time": to_iso(default_event_time)}, *(props for *_, props in rows)])
+        records = await _write_hand(runner, ns, records, created_at)
         if rows:
             await runner.create_edges(ns, L_ENTITY, L_ENTITY, rows)
         await _write_evidence(runner, ns, records, created_at)
@@ -4961,11 +4979,12 @@ async def update_relations(
         require_changes({k: v for k, v in given.items() if v is not None})
         changes.append((set_properties, remove, parse_time(change.get("event_time"), "event_time"), evidence))
 
+    async def current_props() -> dict[str, dict]:
+        return {rid: edge["props"] for rid, edge in (await _relation_states(runner, ns, rids)).items()}
+
     async def plan() -> tuple[list[tuple[str, dict]], dict[str, int]]:
         cited = [(rid, ev) for rid, (*_, evidence) in zip(rids, changes, strict=True) for ev in evidence or []]
-        states = await _relation_states(runner, ns, _dedup_list(rid for rid, _ in cited)) if cited else {}
-        props = {rid: edge["props"] for rid, edge in states.items()}
-        return await _plan_evidence(runner, ns, cited, new_targets=set(), stored_props=props)
+        return await _plan_evidence(runner, ns, cited, new_targets=set(), stored_props=current_props)
 
     stored, planned = await _lock_current_relations(runner, ns, rids, plan)
     currents = {rid: _relation_of(edge) for rid, edge in stored.items()}
@@ -4983,6 +5002,7 @@ async def update_relations(
         await schema_check(runner, Extraction(relations=subjects), Extraction(relations=before))
     created_at = now()
     records, counts = await planned()
+    records = await _write_hand(runner, ns, records, created_at)
     rows: list[tuple[str, str, str, dict]] = []
     written: list[tuple[Relation, dict, datetime | None]] = []
     results: dict[str, Relation] = {}
@@ -6283,6 +6303,7 @@ async def end_relation(
     records, counts = await _plan_evidence(runner, ns, cited, new_targets=set(), stored_props={rid: edge["props"]})
     if rid in counts:
         edge = {**edge, "props": {**edge["props"], "source_count": counts[rid]}}
+    records = await _write_hand(runner, ns, records, known)
     [ended] = await retire_relations(runner, ns, [(edge, None, when)], known)
     await _write_evidence(runner, ns, records, known)
     if (hand := await runner.get_node(ns, L_EVIDENCE, _hand_id(rid))) is not None:

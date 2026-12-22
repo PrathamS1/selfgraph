@@ -320,7 +320,7 @@ export async function mergeRelations(
   await ops.settleHand(runner, ns, await ops.evidenceRowsOf(runner, ns, [survivor, ...found.map((rel) => rel.id)]));
   for (const rel of found) {
     const rows = await ops.scan(ops.nodeListing(runner, ns, L_EVIDENCE, { equals: { target_id: rel.id } }));
-    evidence.push(...(rows.length ? rows.map(decodeEvidence) : [ops.HAND]));
+    evidence.push(...(rows.length || rel.source_count ? rows.map(decodeEvidence) : [ops.HAND]));
   }
   const [merged, conflicts] = foldProperties(current, found);
   const first = earliest([current.event_time, ...found.map((rel) => rel.event_time)]);

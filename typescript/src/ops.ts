@@ -1093,16 +1093,17 @@ interface PlanOptions {
   values?: readonly StatedValues[] | null;
   /**
    * The properties of the stored entities and relation versions among the targets, placeholders left out, to record a
-   * hand write from.
+   * hand write from, or a function that reads them, called only when a target has no evidence.
    */
-  storedProps?: ReadonlyMap<string, Props>;
+  storedProps?: ReadonlyMap<string, Props> | (() => Promise<ReadonlyMap<string, Props>>);
 }
 
 type PendingEvidence = Map<string, readonly [string, Evidence, Set<string>]>;
 
 /**
  * Add the record of the hand write behind each stored target that gets its first evidence, and drop the ones that a
- * target with no evidence implies.
+ * target with no evidence implies. One with no evidence but a source count is what a source's write stopped before
+ * its evidence left, not a hand write.
  *
  * @param pending (PendingEvidence): the evidence to record by id, updated in place.
  * @param gave (Map<string, StatedValues>): each record's stated values by id, updated in place.
@@ -1128,7 +1129,7 @@ function addHandWrites(
     const evid = handId(target);
     const props = storedProps.get(target);
     if (!backed.has(target)) pending.delete(evid);
-    else if (bare.has(target) && props !== undefined) {
+    else if (bare.has(target) && props !== undefined && !props.source_count) {
       const entry = pending.get(evid);
       if (entry === undefined && props.invalidated_at && !props.invalidated_by) ended.add(target);
       pending.set(evid, [target, HAND, new Set([...(entry?.[2] ?? []), DIRECT])]);
@@ -1193,7 +1194,8 @@ async function planEvidence(
           held,
         )
       : [new Map<string, Set<string>>(), new Map<string, number>(), new Set<string>()];
-  const ended = addHandWrites(pending, gave, bare, newTargets, storedProps);
+  const props = typeof storedProps !== "function" ? storedProps : bare.size ? await storedProps() : new Map();
+  const ended = addHandWrites(pending, gave, bare, newTargets, props);
   const records: NodeRow[] = [];
   const counts = new Map<string, number>();
   const added = new Map<string, string[]>();
@@ -1260,6 +1262,25 @@ export async function recordEvidence(
   const items = [...targets].flatMap((t) => evidence.map((ev) => [t, ev] as const));
   const [records] = await planEvidence(runner, ns, items, new Set(), { count: false });
   await writeEvidence(runner, ns, records, known);
+}
+
+/**
+ * Write the records of hand writes, before the source counts that would hide them from a retry.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param records (readonly NodeRow[]): the evidence ids and properties to write.
+ * @param known (Date): the write's timestamp.
+ * @return (NodeRow[]): the other records, to write last.
+ */
+async function writeHand(runner: Runner, ns: string, records: readonly NodeRow[], known: Date): Promise<NodeRow[]> {
+  await writeEvidence(
+    runner,
+    ns,
+    records.filter(([, props]) => isHand(props)),
+    known,
+  );
+  return records.filter(([, props]) => !isHand(props));
 }
 
 /**
@@ -1803,7 +1824,7 @@ export async function upsertEntities(
   const raw = await nodesById(runner, ns, L_ENTITY, eids);
   const stored = new Map<string, Entity>();
   for (const [eid, props] of raw) stored.set(eid, decodeEntity(props));
-  const [records, counts] = await planEvidence(
+  const [planned, counts] = await planEvidence(
     runner,
     ns,
     eids.flatMap((eid) => evidence.map((ev) => [eid, ev] as const)),
@@ -1884,6 +1905,7 @@ export async function upsertEntities(
     if (before !== undefined && props.type !== before.type)
       await runner.removeNodeLabel(ns, L_ENTITY, eid, before.type);
   }
+  const records = await writeHand(runner, ns, planned, createdAt);
   const byType = new Map<string, NodeRow[]>();
   for (const [eid, props] of writes) {
     const rows = byType.get(props.type as string) ?? [];
@@ -4847,7 +4869,7 @@ export async function upsertRelations(
     keyed.map((k) => [k.rid, k.rel] as const),
   );
   for (const [rid, edge] of stored) if (edge.props.is_current) foundCurrent(claims.get(rid)!);
-  const [records, counts] = await planEvidence(
+  const [planned, counts] = await planEvidence(
     runner,
     ns,
     keyed.flatMap((k) => k.evidence.map((ev) => [k.rid, ev] as const)),
@@ -4987,6 +5009,7 @@ export async function upsertRelations(
       { event_time: toIso(defaultEventTime ?? null) },
       ...rows.map(([, , , props]) => props),
     ]);
+    const records = await writeHand(runner, ns, planned, createdAt);
     if (rows.length) await runner.createEdges(ns, L_ENTITY, L_ENTITY, rows);
     await writeEvidence(runner, ns, records, createdAt);
   }
@@ -5311,10 +5334,10 @@ export async function updateRelations(
     });
     whens.push(parseTime(args.event_time, "event_time"));
   }
-  const plan = async () => {
+  const plan = () => {
     const cited = updates.flatMap(([rid, args]) => (args.evidence ?? []).map((ev) => [rid, ev] as const));
-    const states = cited.length ? await relationStates(runner, ns, dedupList(cited.map(([rid]) => rid))) : new Map();
-    const storedProps = new Map([...states].map(([rid, edge]) => [rid, edge.props]));
+    const storedProps = async () =>
+      new Map([...(await relationStates(runner, ns, rids))].map(([rid, edge]) => [rid, edge.props]));
     return planEvidence(runner, ns, cited, new Set(), { storedProps });
   };
   const [stored, planned] = await lockCurrentRelations(runner, ns, rids, plan);
@@ -5332,7 +5355,8 @@ export async function updateRelations(
     { entities: [], relations: subjects.map((s) => ({ ...s, properties: currents.get(s.id)!.properties })) },
   );
   const createdAt = now();
-  const [records, counts] = await planned();
+  const [evidence, counts] = await planned();
+  const records = await writeHand(runner, ns, evidence, createdAt);
   const rows: EdgeWrite[] = [];
   const written: Array<[Relation, Props, Date | null]> = [];
   const results = new Map<string, Relation>();
@@ -6724,9 +6748,10 @@ export async function endRelation(
   const newest = newestEdge(await typedEdgeVersions(runner, ns, rid, isRelationType))!;
   const cited = (evidence ?? []).map((ev) => [rid, ev] as const);
   const storedProps = new Map([[rid, newest.props]]);
-  const [records, counts] = await planEvidence(runner, ns, cited, new Set(), { storedProps });
+  const [planned, counts] = await planEvidence(runner, ns, cited, new Set(), { storedProps });
   const count = counts.get(rid);
   const edge = count === undefined ? newest : { ...newest, props: { ...newest.props, source_count: count } };
+  const records = await writeHand(runner, ns, planned, known);
   const [ended] = await retireRelations(runner, ns, [[edge, null, when]], known);
   await writeEvidence(runner, ns, records, known);
   const hand = await runner.getNode(ns, L_EVIDENCE, handId(rid));

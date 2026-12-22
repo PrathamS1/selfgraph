@@ -2803,11 +2803,11 @@ export async function mergeEntities(
   await ops.settleHand(runner, ns, await ops.evidenceRowsOf(runner, ns, [...current.map((r) => r.id), absorbedId]));
   for (const r of current) {
     const rows = await rowsOf(r.id);
-    raw.set(r.id, rows.length ? rows : [ops.handRow(r.properties)]);
+    raw.set(r.id, rows.length || r.source_count ? rows : [ops.handRow(r.properties)]);
   }
   const evidence = new Map([...raw].map(([rid, rows]) => [rid, rows.map(decodeEvidence)] as const));
   const own = await rowsOf(absorbedId);
-  if (!own.length && !absorbed.placeholder) {
+  if (!own.length && !absorbed.source_count && !absorbed.placeholder) {
     own.push(ops.handRow(absorbed.properties, [...absorbed.aliases, absorbed.name]));
   }
   const rids = ops.dedupList(edges.map((e) => e.props.id as string));

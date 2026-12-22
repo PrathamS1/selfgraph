@@ -458,6 +458,13 @@ function suite(spec: StoreSpec): void {
     const kept = (await g.relations.get(WORKS_ID))!;
     expect([kept.source_count, kept.revision]).toEqual([0, 1]);
     expect((await g.retrieve(null, { entity_ids: ["person:ann"] })).context).toContain("[unsourced]");
+
+    const sourced = open();
+    for (const source of ["crm", "wiki"]) await state(sourced, source);
+    await forget(sourced, "crm", way);
+    expect(await held(sourced)).toEqual([1, 1, 2]);
+    await forget(sourced, "wiki", way);
+    expect(await held(sourced)).toEqual(way === "erase" ? [0, 0, 0] : [0, 1, 2]);
   });
 
   it("a relation written by hand after its source went counts no source", async () => {
@@ -469,19 +476,6 @@ function suite(spec: StoreSpec): void {
     await g.sources.erase("crm");
     expect(await held(g)).toEqual([1, 1, 2]);
   });
-
-  it.each(["erase", "retire"] as const)(
-    "a relation only sources state goes with the last of them (%s)",
-    async (way) => {
-      const g = open();
-      await state(g, "crm");
-      await state(g, "wiki");
-      await forget(g, "crm", way);
-      expect(await held(g)).toEqual([1, 1, 2]);
-      await forget(g, "wiki", way);
-      expect(await held(g)).toEqual(way === "erase" ? [0, 0, 0] : [0, 1, 2]);
-    },
-  );
 
   it("erase keeps the values written by hand", async () => {
     const g = open();
@@ -585,6 +579,24 @@ function suite(spec: StoreSpec): void {
     await copy.sources.erase("crm");
     expect(await held(copy)).toEqual([1, 1, 2]);
   });
+
+  it.runIf(spec.name === "kuzu").each([true, false])(
+    "an insert cut off before its evidence does not change who wrote the fact (%s)",
+    async (hand) => {
+      const g = open();
+      if (hand) await state(g, null);
+      const upsert = g.store.upsertNodes.bind(g.store);
+      const cut = vi.spyOn(g.store, "upsertNodes").mockImplementation(async (ns, label, rows, options) => {
+        if (label === L_EVIDENCE && rows.some(([, row]) => !isHand(row))) throw new Error("connection lost");
+        return upsert(ns, label, rows, options);
+      });
+      await expect(state(g, "crm")).rejects.toThrow("connection lost");
+      cut.mockRestore();
+      await state(g, "crm");
+      await g.sources.erase("crm");
+      expect(await held(g)).toEqual(hand ? [1, 1, 2] : [0, 0, 0]);
+    },
+  );
 }
 
 await forEachStore("sources", suite);

@@ -454,6 +454,14 @@ def test_a_relation_written_by_hand_outlives_a_source_that_states_it(way, order)
     assert (kept.source_count, kept.revision) == (0, 1)
     assert "[unsourced]" in run(g.retrieve(entity_ids=["person:ann"])).context
 
+    sourced = fresh_graph("sources-only")
+    for source in ("crm", "wiki"):
+        _state(sourced, source)
+    _forget(sourced, "crm", way)
+    assert _held(sourced) == (1, 1, 2)
+    _forget(sourced, "wiki", way)
+    assert _held(sourced) == ((0, 0, 0) if way == "erase" else (0, 1, 2))
+
 
 def test_a_relation_written_by_hand_after_its_source_went_counts_no_source():
     g = fresh_graph("sources-hand-again")
@@ -463,17 +471,6 @@ def test_a_relation_written_by_hand_after_its_source_went_counts_no_source():
     assert run(g.relations.get(relation_id(**WORKS))).source_count == 0
     run(g.sources.erase("crm"))
     assert _held(g) == (1, 1, 2)
-
-
-@pytest.mark.parametrize("way", ["erase", "retire"])
-def test_a_relation_only_sources_state_goes_with_the_last_of_them(way):
-    g = fresh_graph("sources-only")
-    _state(g, "crm")
-    _state(g, "wiki")
-    _forget(g, "crm", way)
-    assert _held(g) == (1, 1, 2)
-    _forget(g, "wiki", way)
-    assert _held(g) == ((0, 0, 0) if way == "erase" else (0, 1, 2))
 
 
 def test_erase_keeps_the_values_written_by_hand():
@@ -575,3 +572,25 @@ def test_a_snapshot_keeps_the_record_of_a_hand_write_and_exported_facts_leave_it
     run(copy.import_snapshot(run(g.export_snapshot())))
     run(copy.sources.erase("crm"))
     assert _held(copy) == (1, 1, 2)
+
+
+@pytest.mark.skipif(not AUTO_COMMIT, reason="the store rolls a cut-off insert back")
+@pytest.mark.parametrize("hand", [True, False])
+def test_an_insert_cut_off_before_its_evidence_does_not_change_who_wrote_the_fact(hand, monkeypatch):
+    g = fresh_graph("sources-hand-cut")
+    if hand:
+        _state(g, None)
+    upsert = g.store.upsert_nodes
+
+    async def cut(ns, label, rows, **kwargs):
+        if label == _ops.L_EVIDENCE and any(not _ops.is_hand(row) for _, row in rows):
+            raise RuntimeError("connection lost")
+        return await upsert(ns, label, rows, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(g.store, "upsert_nodes", cut)
+        with pytest.raises(RuntimeError, match="connection lost"):
+            _state(g, "crm")
+    _state(g, "crm")
+    run(g.sources.erase("crm"))
+    assert _held(g) == ((1, 1, 2) if hand else (0, 0, 0))
