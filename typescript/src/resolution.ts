@@ -3657,8 +3657,8 @@ async function undoRevision(runner: Runner, ns: string, rec: MergeRecord, rw: Me
   const ends = before.invalidated_at ? [] : ENDING_KEYS;
   const ending = Object.fromEntries(ends.map((key) => [key, ended[key] ?? null]));
   kept.push([last.type, last.from_id, last.to_id, { ...last.props, ...ending }]);
-  await runner.deleteEdges(ns, rw.id);
   await runner.createEdges(ns, L_ENTITY, L_ENTITY, kept);
+  await runner.deleteEdges(ns, rw.id, edges.slice(first).map(ops.revisionOf));
   return edges[edges.length - 1]!;
 }
 
@@ -3772,13 +3772,13 @@ async function undoPreference(runner: Runner, ns: string, rec: MergeRecord, rw: 
         },
       };
   }
-  await runner.deleteEdges(ns, rw.id);
   await runner.createEdges(
     ns,
     L_PROFILE,
     L_ENTITY,
     kept.map((e): EdgeWrite => [e.type, e.from_id, e.to_id, e.props]),
   );
+  await runner.deleteEdges(ns, rw.id, edges.slice(kept.length).map(ops.revisionOf));
   return kept.at(-1)!.props.is_current ? [] : edges.slice(kept.length);
 }
 
@@ -3789,10 +3789,11 @@ async function undoPreference(runner: Runner, ns: string, rec: MergeRecord, rw: 
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
- * @param rows (Props[]): the stored evidence nodes of a relation.
+ * @param given (Props[]): the stored evidence nodes of a relation.
  * @return ([string, Date, string] | undefined): the replacing version, when it replaced, and when the last replacement was stored, or undefined when any record stands.
  */
-async function withdrawal(runner: Runner, ns: string, rows: Props[]): Promise<[string, Date, string] | undefined> {
+async function withdrawal(runner: Runner, ns: string, given: Props[]): Promise<[string, Date, string] | undefined> {
+  const rows = given.filter((r) => r.source_version !== ops.ENDED.source_version);
   const stored = await ops.nodesById(
     runner,
     ns,

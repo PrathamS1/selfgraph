@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { relationId, type SelfGraph } from "../src/index.js";
-import { L_EVIDENCE } from "../src/labels.js";
+import { L_ENTITY, L_EVIDENCE } from "../src/labels.js";
 import { evidenceRowsOf, isHand } from "../src/ops.js";
 import { forEachStore, freshGraphs, type StoreSpec } from "./helpers.js";
 
@@ -40,12 +40,24 @@ async function state(g: SelfGraph, source: string | null, properties: Record<str
   else await g.insert.text(`${source}: Ann works at Acme.`, { source_id: source, facts });
 }
 
-async function writeAsBefore(g: SelfGraph): Promise<void> {
-  const rows = await evidenceRowsOf(g.store, g.namespace, [WORKS_ID, "person:ann", "company:acme"]);
+async function writeAsBefore(g: SelfGraph, ids = [WORKS_ID, "person:ann", "company:acme"]): Promise<void> {
+  const rows = await evidenceRowsOf(g.store, g.namespace, ids);
   for (const row of [...rows.values()].flat()) {
     if (isHand(row)) await g.store.deleteNodes(g.namespace, L_EVIDENCE, [row.id as string]);
     else await g.store.upsertNode(g.namespace, L_EVIDENCE, row.id as string, { ...row, tracked: null });
   }
+}
+
+async function cut(g: SelfGraph, call: () => Promise<unknown>, at: number, name: "upsertNodes" | "createEdges") {
+  const real = (g.store[name] as (...args: unknown[]) => Promise<unknown>).bind(g.store);
+  let count = 0;
+  const spy = vi.spyOn(g.store, name).mockImplementation((async (...args: unknown[]) => {
+    if (args[1] === (name === "upsertNodes" ? L_EVIDENCE : L_ENTITY)) count += 1;
+    if (count === at) throw new Error("connection lost");
+    return real(...args);
+  }) as never);
+  await expect(call()).rejects.toThrow("connection lost");
+  spy.mockRestore();
 }
 
 function suite(spec: StoreSpec): void {
@@ -206,6 +218,84 @@ function suite(spec: StoreSpec): void {
       expect(await held(g)).toEqual(hand ? [1, 1, 2] : [0, 0, 0]);
     },
   );
+
+  it.runIf(spec.name === "kuzu")("an erase cut off while it records old hand writes finds them again", async () => {
+    const g = open();
+    const names = Array.from({ length: 1_100 }, (_, i) => `n${i}`);
+    const facts = { entities: names.map((name) => ({ type: "Person", name })) };
+    await g.insert.facts(facts);
+    await new Promise((done) => setTimeout(done, 5));
+    await g.insert.facts(facts, { source_id: "crm" });
+    await writeAsBefore(
+      g,
+      names.map((name) => `person:${name}`),
+    );
+    await cut(g, () => g.sources.erase("crm"), 2, "upsertNodes");
+    await g.sources.erase("crm");
+    expect(await g.store.matchNodes(g.namespace, L_ENTITY, { limit: 2_000 })).toHaveLength(1_100);
+  });
+
+  it.each([true, false])("deduplicated relations keep apart what a hand and a source gave (%s)", async (first) => {
+    const g = open();
+    const hand = { ...WORKS, id: first ? "relation:a" : "relation:b", properties: { level: 1, team: "x" } };
+    const sourced = { ...WORKS, id: first ? "relation:b" : "relation:a", properties: { level: 1, desk: "x" } };
+    const entities = PEOPLE.slice(0, 2);
+    await g.insert.facts({ entities, relations: [hand] });
+    await g.insert.facts({ entities, relations: [sourced] }, { source_id: "crm" });
+    await g.maintenance.dedupeRelations({ dry_run: false });
+    await g.sources.erase("crm");
+    expect((await g.relations.list()).items.map((r) => r.properties)).toEqual([{ level: 1, team: "x" }]);
+  });
+
+  it.each(["merge", "dedupe", "old"])("a relation ended by hand stays ended through (%s)", async (how) => {
+    const g = open();
+    const tick = () => new Promise((done) => setTimeout(done, 5));
+    await state(g, null);
+    await tick();
+    await state(g, "crm");
+    await g.relations.end(WORKS_ID);
+    await tick();
+    await state(g, "wiki");
+    if (how === "merge") {
+      await g.entities.create("Bo", "Person");
+      await g.entities.merge("person:bo", "person:ann");
+    } else if (how === "dedupe") {
+      await g.insert.facts({ relations: [{ ...WORKS, id: "relation:0" }] }, { source_id: "wiki" });
+      await g.maintenance.dedupeRelations({ dry_run: false });
+    } else await writeAsBefore(g);
+    for (const source of ["crm", "wiki"]) await g.sources.retire(source);
+    expect((await held(g)).slice(0, 2)).toEqual([0, 1]);
+    for (const source of ["crm", "wiki"]) await g.sources.erase(source);
+    expect((await held(g)).slice(0, 2)).toEqual([0, 1]);
+  });
+
+  it.runIf(spec.name === "kuzu")("an unmerge cut off keeps a relation ended by hand", async () => {
+    const g = open();
+    await state(g, null);
+    await g.relations.end(WORKS_ID);
+    const facts = {
+      entities: [{ type: "Person", name: "Bo" }, PEOPLE[1]!],
+      relations: [{ ...WORKS, from_entity: "person:bo" }],
+    };
+    await g.insert.facts(facts, { source_id: "crm" });
+    const [merge] = (await g.entities.merge("person:ann", "person:bo")).merges;
+    await cut(g, () => g.entities.unmerge(merge!.id), 2, "createEdges");
+    await g.entities.unmerge(merge!.id);
+    await g.sources.erase("crm");
+    expect((await held(g)).slice(0, 2)).toEqual([0, 1]);
+  });
+
+  it("a renamed attribute written by hand outlives a source that states it", async () => {
+    const g = open();
+    await g.entities.create("Ann", "Person", { properties: { title: "cto" } });
+    await g.insert.facts({ entities: [PEOPLE[0]!] }, { source_id: "crm" });
+    const rename = { from_key: "title", to_key: "role", dry_run: false };
+    await g.maintenance.migrateAttributes("Person", "rename", rename);
+    const stated = { entities: [{ ...PEOPLE[0]!, properties: { role: "cto" } }] };
+    await g.insert.facts(stated, { source_id: "wiki" });
+    for (const source of ["crm", "wiki"]) await g.sources.erase(source);
+    expect((await g.entities.get("person:ann"))!.properties).toEqual({ role: "cto" });
+  });
 }
 
 await forEachStore("hand writes", suite);

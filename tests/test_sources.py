@@ -430,8 +430,8 @@ def _state(g, source: str | None, properties: dict | None = None):
     return run(g.insert.text(f"{source}: Ann works at Acme.", source_id=source, facts=facts))
 
 
-async def _write_as_before(g):
-    rows = await _ops.evidence_of(g.store, g.namespace, [relation_id(**WORKS), "person:ann", "company:acme"])
+async def _write_as_before(g, ids=(relation_id(**WORKS), "person:ann", "company:acme")):
+    rows = await _ops.evidence_of(g.store, g.namespace, ids)
     for row in (row for held in rows.values() for row in held):
         if _ops.is_hand(row):
             await g.store.delete_nodes(g.namespace, _ops.L_EVIDENCE, [row["id"]])
@@ -594,3 +594,94 @@ def test_an_insert_cut_off_before_its_evidence_does_not_change_who_wrote_the_fac
     _state(g, "crm")
     run(g.sources.erase("crm"))
     assert _held(g) == ((1, 1, 2) if hand else (0, 0, 0))
+
+
+async def _cut(g, call, at, name="upsert_nodes", label=_ops.L_EVIDENCE):
+    real, count = getattr(g.store, name), 0
+
+    async def write(ns, first, *args, **kwargs):
+        nonlocal count
+        count += first == label or label is None
+        if count == at:
+            raise RuntimeError("connection lost")
+        return await real(ns, first, *args, **kwargs)
+
+    setattr(g.store, name, write)
+    try:
+        with pytest.raises(RuntimeError, match="connection lost"):
+            await call()
+    finally:
+        setattr(g.store, name, real)
+
+
+@pytest.mark.skipif(not AUTO_COMMIT, reason="the store rolls a cut-off erase back")
+def test_an_erase_cut_off_while_it_records_old_hand_writes_finds_them_again(monkeypatch):
+    monkeypatch.setattr(_ops, "_batches", lambda rows, size=2: (rows[i : i + 2] for i in range(0, len(rows), 2)))
+    g = fresh_graph("sources-old-cut")
+    facts = {"entities": PEOPLE}
+    run(g.insert.facts(facts))
+    run(g.insert.facts(facts, source_id="crm"))
+    ids = ["person:ann", "company:acme", "company:globex"]
+    run(_write_as_before(g, ids))
+    run(_cut(g, lambda: g.sources.erase("crm"), 2))
+    run(g.sources.erase("crm"))
+    assert sorted(e.id for e in run(g.entities.list()).items) == sorted(ids)
+
+
+@pytest.mark.parametrize("ids", [("relation:a", "relation:b"), ("relation:b", "relation:a")])
+def test_deduplicated_relations_keep_apart_the_values_a_hand_and_a_source_gave(ids):
+    g = fresh_graph("sources-dedupe")
+    for rid, source, own in zip(ids, (None, "crm"), ("team", "desk"), strict=True):
+        relation = {**WORKS, "id": rid, "properties": {"level": 1, own: "x"}}
+        run(g.insert.facts({"entities": PEOPLE[:2], "relations": [relation]}, source_id=source))
+    run(g.maintenance.dedupe_relations(dry_run=False))
+    run(g.sources.erase("crm"))
+    assert [r.properties for r in run(g.relations.list()).items] == [{"level": 1, "team": "x"}]
+
+
+@pytest.mark.parametrize("how", ["merge", "dedupe", "old"])
+def test_a_relation_ended_by_hand_stays_ended_through(how):
+    g = fresh_graph("sources-ended")
+    _state(g, None)
+    _state(g, "crm")
+    run(g.relations.end(relation_id(**WORKS)))
+    _state(g, "wiki")
+    if how == "merge":
+        run(g.entities.create("Bo", "Person"))
+        run(g.entities.merge("person:bo", "person:ann"))
+    elif how == "dedupe":
+        run(g.insert.facts({"relations": [{**WORKS, "id": "relation:0"}]}, source_id="wiki"))
+        run(g.maintenance.dedupe_relations(dry_run=False))
+    else:
+        run(_write_as_before(g))
+    for source in ("crm", "wiki"):
+        run(g.sources.retire(source))
+    assert _held(g)[:2] == (0, 1)
+    for source in ("crm", "wiki"):
+        run(g.sources.erase(source))
+    assert _held(g)[:2] == (0, 1)
+
+
+@pytest.mark.skipif(not AUTO_COMMIT, reason="the store rolls a cut-off unmerge back")
+def test_an_unmerge_cut_off_keeps_a_relation_ended_by_hand():
+    g = fresh_graph("sources-ended-cut")
+    _state(g, None)
+    run(g.relations.end(relation_id(**WORKS)))
+    bo = [{"type": "Person", "name": "Bo"}, PEOPLE[1]]
+    run(g.insert.facts({"entities": bo, "relations": [{**WORKS, "from_entity": "person:bo"}]}, source_id="crm"))
+    [merge] = run(g.entities.merge("person:ann", "person:bo")).merges
+    run(_cut(g, lambda: g.entities.unmerge(merge.id), 2, "create_edges", _ops.L_ENTITY))
+    run(g.entities.unmerge(merge.id))
+    run(g.sources.erase("crm"))
+    assert _held(g)[:2] == (0, 1)
+
+
+def test_a_renamed_attribute_written_by_hand_outlives_a_source_that_states_it():
+    g = fresh_graph("sources-attribute")
+    run(g.entities.create("Ann", "Person", properties={"title": "cto"}))
+    run(g.insert.facts({"entities": [PEOPLE[0]]}, source_id="crm"))
+    run(g.maintenance.migrate_attributes("Person", "rename", from_key="title", to_key="role", dry_run=False))
+    run(g.insert.facts({"entities": [{**PEOPLE[0], "properties": {"role": "cto"}}]}, source_id="wiki"))
+    for source in ("crm", "wiki"):
+        run(g.sources.erase(source))
+    assert run(g.entities.get("person:ann")).properties == {"role": "cto"}

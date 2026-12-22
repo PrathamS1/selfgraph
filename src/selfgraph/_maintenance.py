@@ -593,13 +593,14 @@ async def merge_relations(
         return counts, True, None
     if not found:
         return counts, False, None
-    evidence = []
+    evidence, values = [], []
     await _ops.settle_hand(runner, ns, await _ops.evidence_of(runner, ns, [survivor, *duplicates]))
     for rel in found:
         rows = await _ops._paged(partial(runner.match_nodes, ns, L_EVIDENCE, equals={"target_id": rel.id}))
-        evidence.extend(decode_evidence(row) for row in rows)
         if not rows and rel is not None and not rel.source_count:
-            evidence.append(_ops.HAND)
+            rows = [_ops.hand_row(rel.properties)]
+        evidence.extend(decode_evidence(row) for row in rows)
+        values.extend(_ops.evidence_values(row) for row in rows)
     merged, conflicts = fold_properties(current, found)
     first = min((aware(r.event_time) for r in (current, *found) if r.event_time is not None), default=None)
     same_time = to_iso(first) == to_iso(current.event_time)
@@ -611,6 +612,7 @@ async def merge_relations(
         remove_properties=[],
         event_time=None if same_time else first,
         evidence=evidence,
+        values=values,
     )
     gone = [
         {
@@ -1282,6 +1284,7 @@ async def migrate_attributes(
     if result.conflicts:
         raise ConflictError("Entity", result.conflicts[0])
     await _ops._precheck_nodes(runner, ns, L_ENTITY, [(eid, encoded) for eid, _, _, encoded, _ in planned])
+    await _ops.edit_hand(runner, ns, {e: {"properties": u, "remove_properties": x} for e, u, x, *_ in planned})
     for eid, updates, removes, encoded, etype in planned:
         await _ops.preserve_entity_writes(runner, ns, [(eid, {"properties": updates, "remove_properties": removes})])
         await runner.upsert_node(ns, L_ENTITY, eid, encoded, extra_label=etype)

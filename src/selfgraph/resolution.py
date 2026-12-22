@@ -3309,8 +3309,8 @@ async def _undo_revision(runner: Any, ns: str, rec: MergeRecord, rw: MergeRewrit
     ends = () if before.invalidated_at else ("is_current", "invalidated_at", "invalidated_by", "invalidated_known_at")
     ending = {k: ended.get(k) for k in ends}
     kept.append((last["type"], last["from_id"], last["to_id"], {**last["props"], **ending}))
-    await runner.delete_edges(ns, rw.id)
     await runner.create_edges(ns, L_ENTITY, L_ENTITY, kept)
+    await runner.delete_edges(ns, rw.id, [_ops._revision(e) for e in edges[first:]])
     return edges[-1]
 
 
@@ -3429,10 +3429,10 @@ async def _undo_preference(runner: Any, ns: str, rec: MergeRecord, rw: MergeRewr
                 },
             }
             kept[-1] = last
-    await runner.delete_edges(ns, rw.id)
     await runner.create_edges(
         ns, L_PROFILE, L_ENTITY, [(e["type"], e["from_id"], e["to_id"], e["props"]) for e in kept]
     )
+    await runner.delete_edges(ns, rw.id, [_ops._revision(e) for e in edges[len(kept) :]])
     return [] if last["props"].get("is_current") else edges[len(kept) :]
 
 
@@ -3447,6 +3447,7 @@ async def _withdrawal(runner: Any, ns: str, rows: list[dict[str, Any]]) -> tuple
     @return (tuple[str, datetime, datetime] | None): the replacing version, when it replaced, and when the last
         replacement was stored, or None when any record stands.
     """
+    rows = [r for r in rows if r["source_version"] != _ops.ENDED.source_version]
     stored = await _ops._nodes_by_id(runner, ns, L_SOURCE_VERSION, _ops._dedup_list(r["source_version"] for r in rows))
     marks = [stored.get(r["source_version"], {}) for r in rows]
     if not marks or not all(m.get("replaced_by") for m in marks):
