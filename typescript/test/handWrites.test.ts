@@ -1,0 +1,211 @@
+import { expect, it, vi } from "vitest";
+import { relationId, type SelfGraph } from "../src/index.js";
+import { L_EVIDENCE } from "../src/labels.js";
+import { evidenceRowsOf, isHand } from "../src/ops.js";
+import { forEachStore, freshGraphs, type StoreSpec } from "./helpers.js";
+
+const PEOPLE = [
+  { type: "Person", name: "Ann" },
+  { type: "Company", name: "Acme" },
+  { type: "Company", name: "Globex" },
+];
+const WORKS = { from_entity: "person:ann", type: "WORKS_AT", to_entity: "company:acme" };
+const WORKS_ID = relationId(WORKS.from_entity, WORKS.type, WORKS.to_entity);
+
+type Way = "erase" | "retire" | "edit" | "sync";
+
+async function forget(g: SelfGraph, source: string, way: Way): Promise<{ warnings: { code: string }[] }> {
+  if (way === "erase") {
+    const plan = await g.sources.erase(source, { dry_run: true });
+    const done = await g.sources.erase(source);
+    expect(plan.erased).toEqual(done.erased);
+    return done;
+  }
+  if (way === "edit") {
+    const facts = { entities: PEOPLE.slice(0, 1) };
+    return g.insert.text(`${source} says nothing.`, { source_id: source, facts, replace_source: true });
+  }
+  return way === "retire" ? g.sources.retire(source) : g.insert.sync({ [source]: "" });
+}
+
+async function held(g: SelfGraph): Promise<number[]> {
+  const current = (await g.relations.list()).items.length;
+  const stored = (await g.relations.list({ include_invalidated: true })).items.length;
+  return [current, stored, (await g.entities.list()).items.length];
+}
+
+async function state(g: SelfGraph, source: string | null, properties: Record<string, string | number> = {}) {
+  const facts = { entities: PEOPLE.slice(0, 2), relations: [{ ...WORKS, properties }] };
+  if (source === null) await g.insert.facts(facts);
+  else await g.insert.text(`${source}: Ann works at Acme.`, { source_id: source, facts });
+}
+
+async function writeAsBefore(g: SelfGraph): Promise<void> {
+  const rows = await evidenceRowsOf(g.store, g.namespace, [WORKS_ID, "person:ann", "company:acme"]);
+  for (const row of [...rows.values()].flat()) {
+    if (isHand(row)) await g.store.deleteNodes(g.namespace, L_EVIDENCE, [row.id as string]);
+    else await g.store.upsertNode(g.namespace, L_EVIDENCE, row.id as string, { ...row, tracked: null });
+  }
+}
+
+function suite(spec: StoreSpec): void {
+  const open = freshGraphs(spec, "handwrites");
+
+  const orders = [
+    [null, "crm"],
+    ["crm", null],
+  ];
+  it.each(
+    (["erase", "retire", "edit", "sync"] as const).flatMap((way) => orders.map((order) => [way, order] as const)),
+  )("keeps a relation written by hand when a source that states it goes (%s, %j)", async (way, order) => {
+    const g = open();
+    for (const source of order) await state(g, source);
+    expect((await g.relations.evidence(WORKS_ID)).items.map((e) => e.source_id)).toEqual(["crm"]);
+    expect((await g.relations.get(WORKS_ID))!.source_count).toBe(1);
+    const { warnings } = await forget(g, "crm", way);
+    expect([await held(g), warnings]).toEqual([[1, 1, 2], []]);
+    const kept = (await g.relations.get(WORKS_ID))!;
+    expect([kept.source_count, kept.revision]).toEqual([0, 1]);
+    expect((await g.retrieve(null, { entity_ids: ["person:ann"] })).context).toContain("[unsourced]");
+
+    const sourced = open();
+    for (const source of ["crm", "wiki"]) await state(sourced, source);
+    await forget(sourced, "crm", way);
+    expect(await held(sourced)).toEqual([1, 1, 2]);
+    await forget(sourced, "wiki", way);
+    expect(await held(sourced)).toEqual(way === "erase" ? [0, 0, 0] : [0, 1, 2]);
+  });
+
+  it("a relation written by hand after its source went counts no source", async () => {
+    const g = open();
+    await state(g, "crm");
+    await g.sources.retire("crm");
+    await state(g, null);
+    expect((await g.relations.get(WORKS_ID))!.source_count).toBe(0);
+    await g.sources.erase("crm");
+    expect(await held(g)).toEqual([1, 1, 2]);
+  });
+
+  it("erase keeps the values written by hand", async () => {
+    const g = open();
+    await state(g, null, { role: "engineer", level: 1 });
+    await state(g, "crm", { role: "manager", level: 1, desk: "4" });
+    await g.relations.update(WORKS_ID, { set_properties: { team: "core" } });
+    await state(g, "wiki", { team: "core" });
+    await g.entities.update("person:ann", { properties: { email: "ann@acme.example" } });
+    const ann = { ...PEOPLE[0]!, aliases: ["Annie"], properties: { email: "ann@acme.example", city: "Oslo" } };
+    await g.insert.text("Annie lives in Oslo.", { source_id: "hr", facts: { entities: [ann] } });
+    for (const source of ["crm", "wiki", "hr"]) await g.sources.erase(source);
+    expect((await g.relations.get(WORKS_ID))!.properties).toEqual({ role: "engineer", level: 1, team: "core" });
+    const kept = (await g.entities.get("person:ann"))!;
+    expect([kept.properties, kept.aliases, kept.source_count]).toEqual([{ email: "ann@acme.example" }, [], 0]);
+  });
+
+  it("a relation ended by hand does not come back when a source that restated it goes", async () => {
+    const g = open();
+    await state(g, null);
+    await state(g, "crm");
+    await g.relations.end(WORKS_ID);
+    await state(g, "wiki");
+    expect(await held(g)).toEqual([1, 1, 2]);
+    await g.sources.erase("wiki");
+    await g.sources.erase("crm");
+    expect(await held(g)).toEqual([0, 1, 2]);
+  });
+
+  it.each([true, false])("erase keeps a preference and decision only when written by hand (%s)", async (hand) => {
+    const g = open();
+    const liked = { subject_entity: "person:ann", key: "company", value_entity: "company:acme" };
+    const facts = { entities: PEOPLE.slice(0, 2), preferences: [liked], decisions: [{ title: "Join Acme" }] };
+    const kept = async () => [
+      (await g.preferences.list()).items.length,
+      (await g.decisions.list()).items.map((d) => d.status),
+    ];
+    if (hand) await g.insert.facts(facts);
+    for (const source of ["crm", "wiki"]) {
+      await g.insert.text(`${source}: Ann likes Acme.`, { source_id: source, facts });
+    }
+    await g.sources.erase("crm");
+    expect(await kept()).toEqual([1, ["completed"]]);
+    await g.sources.erase("wiki");
+    expect(await kept()).toEqual(hand ? [1, ["completed"]] : [0, []]);
+  });
+
+  it.each(["api", "gateway"])(
+    "a merge and its unmerge keep apart what a hand and a source wrote (%s)",
+    async (hand) => {
+      const g = open();
+      const sourced = hand === "api" ? "gateway" : "api";
+      const uses = (name: string) => ({
+        entities: [
+          { type: "Service", name },
+          { type: "Database", name: "Postgres" },
+        ],
+        relations: [{ from_entity: `service:${name}`, type: "USES", to_entity: "database:postgres" }],
+      });
+      const listed = async () =>
+        Object.fromEntries((await g.relations.list()).items.map((r) => [r.from_entity, r.source_count]));
+      await g.insert.facts(uses(hand));
+      await g.insert.text(`The ${sourced} uses Postgres.`, { source_id: "crm", facts: uses(sourced) });
+      const [merge] = (await g.entities.merge("service:api", "service:gateway")).merges;
+      expect(await listed()).toEqual({ "service:api": 1 });
+      await g.entities.unmerge(merge!.id);
+      expect(await listed()).toEqual({ [`service:${hand}`]: 0, [`service:${sourced}`]: 1 });
+      await g.entities.merge("service:api", "service:gateway");
+      await g.sources.erase("crm");
+      expect(await listed()).toEqual({ "service:api": 0 });
+    },
+  );
+
+  it.each(["erase", "retire", "edit"] as const)(
+    "a store without records of hand writes tells them by time (%s)",
+    async (way) => {
+      for (const [order, hand] of [
+        [[null, "crm"], true],
+        [["crm", "wiki"], false],
+      ] as const) {
+        const g = open();
+        for (const source of order) {
+          await state(g, source, { role: "engineer" });
+          await new Promise((done) => setTimeout(done, 5));
+        }
+        await writeAsBefore(g);
+        for (const source of order) if (source !== null) await forget(g, source, way);
+        expect(await held(g)).toEqual(hand ? [1, 1, 2] : way === "erase" ? [0, 0, 0] : [0, 1, 2]);
+        if (hand) expect((await g.relations.get(WORKS_ID))!.properties).toEqual({ role: "engineer" });
+      }
+    },
+  );
+
+  it("a snapshot keeps the record of a hand write and exported facts leave it out", async () => {
+    const g = open();
+    await state(g, "crm");
+    await state(g, null);
+    const { relations } = await g.exportFacts();
+    expect(relations!.map((r) => r.evidence!.map((e) => e.source_id))).toEqual([["crm"]]);
+    const copy = open();
+    await copy.importSnapshot(await g.exportSnapshot());
+    await copy.sources.erase("crm");
+    expect(await held(copy)).toEqual([1, 1, 2]);
+  });
+
+  it.runIf(spec.name === "kuzu").each([true, false])(
+    "an insert cut off before its evidence does not change who wrote the fact (%s)",
+    async (hand) => {
+      const g = open();
+      if (hand) await state(g, null);
+      const upsert = g.store.upsertNodes.bind(g.store);
+      const cut = vi.spyOn(g.store, "upsertNodes").mockImplementation(async (ns, label, rows, options) => {
+        if (label === L_EVIDENCE && rows.some(([, row]) => !isHand(row))) throw new Error("connection lost");
+        return upsert(ns, label, rows, options);
+      });
+      await expect(state(g, "crm")).rejects.toThrow("connection lost");
+      cut.mockRestore();
+      await state(g, "crm");
+      await g.sources.erase("crm");
+      expect(await held(g)).toEqual(hand ? [1, 1, 2] : [0, 0, 0]);
+    },
+  );
+}
+
+await forEachStore("hand writes", suite);
