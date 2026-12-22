@@ -322,8 +322,11 @@ function suite(spec: StoreSpec): void {
       await g.insert.facts({ entities }, source === null ? {} : { source_id: source });
       await new Promise((done) => setTimeout(done, 5));
     }
+    const cities = async () => [...new Set((await g.entities.list()).items.map((e) => e.properties.city))];
     await g.sources.erase("wiki");
-    expect(new Set((await g.entities.list()).items.map((e) => e.properties.city))).toEqual(new Set(["Oslo"]));
+    expect(await cities()).toEqual(["Oslo"]);
+    await g.sources.erase("crm");
+    expect(await cities()).toEqual(["Rome"]);
   });
 }
 

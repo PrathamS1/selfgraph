@@ -709,5 +709,6 @@ def test_an_erased_source_gives_back_the_newest_value_and_not_an_older_hand_writ
     for source, city in ((None, "Rome"), ("crm", "Oslo"), ("wiki", "Bonn")):
         entities = [{"type": "Person", "name": name, "properties": {"city": city}} for name in names]
         run(g.insert.facts({"entities": entities}, source_id=source))
-    run(g.sources.erase("wiki"))
-    assert {e.properties["city"] for e in run(g.entities.list()).items} == {"Oslo"}
+    for source, left in (("wiki", "Oslo"), ("crm", "Rome")):
+        run(g.sources.erase(source))
+        assert {e.properties["city"] for e in run(g.entities.list()).items} == {left}
