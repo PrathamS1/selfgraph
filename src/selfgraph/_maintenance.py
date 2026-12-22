@@ -594,11 +594,11 @@ async def merge_relations(
     if not found:
         return counts, False, None
     evidence = []
-    await _ops.settle_hand(runner, ns, await _ops.evidence_of(runner, ns, [survivor, *(rel.id for rel in found)]))
+    await _ops.settle_hand(runner, ns, await _ops.evidence_of(runner, ns, [survivor, *duplicates]))
     for rel in found:
         rows = await _ops._paged(partial(runner.match_nodes, ns, L_EVIDENCE, equals={"target_id": rel.id}))
         evidence.extend(decode_evidence(row) for row in rows)
-        if not rows and not rel.source_count:
+        if not rows and rel is not None and not rel.source_count:
             evidence.append(_ops.HAND)
     merged, conflicts = fold_properties(current, found)
     first = min((aware(r.event_time) for r in (current, *found) if r.event_time is not None), default=None)

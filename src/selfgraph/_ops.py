@@ -1290,7 +1290,7 @@ async def _plan_evidence(
             had = evidence_values(stored[evid])
             more = _add_values(had, gave.get(evid, {}))
             if new_via or more != had or stored[evid].get("ended"):
-                grown = {"via": [*held_via, *new_via]} if new_via else {}
+                grown: dict[str, Any] = {"via": [*held_via, *new_via]} if new_via else {}
                 if stored[evid].get("ended"):
                     grown["ended"] = None
                 records.append((evid, {**stored[evid], **grown, **_values_props(more)}))
