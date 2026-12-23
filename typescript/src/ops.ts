@@ -7887,11 +7887,7 @@ async function firstWritten(runner: Runner, ns: string, ids: readonly string[]):
     const edges = (await typedEdgeVersions(runner, ns, tid, isPreferenceType)).sort(
       (a, b) => revisionOf(a) - revisionOf(b),
     );
-    const ended = dedupList(
-      edges.map((e) => (e.props.invalidated_by as string | null | undefined) ?? "").filter((v) => v),
-    );
-    const retired = await nodesById(runner, ns, L_SOURCE_VERSION, ended);
-    const cut = edges.reduce((at, e, i) => (retired.has(e.props.invalidated_by as string) ? i + 1 : at), 0);
+    const cut = edges.reduce((at, e, i) => (bySource(e.props.invalidated_by) ? i + 1 : at), 0);
     if (cut < edges.length) starts.set(tid, fromIso(edges[cut].props.created_at as string)!);
   }
   return starts;
@@ -7920,12 +7916,12 @@ async function writtenByHand(
   );
   const hand = new Set<string>();
   for (const [tid, start] of starts) {
-    const stated = (support.get(tid) ?? []).some((r) =>
-      r.sourced_from
-        ? knownBy(start, fromIso(r.sourced_from as string)!)
-        : r.created_at &&
+    const stated = (support.get(tid) ?? []).some(
+      (r) =>
+        (r.sourced_from && knownBy(start, fromIso(r.sourced_from as string))) ||
+        (r.created_at &&
           knownBy(fromIso(r.created_at as string), start) &&
-          !replacedBy(versions.get(r.source_version as string), start),
+          !replacedBy(versions.get(r.source_version as string), start)),
     );
     if (!stated) hand.add(tid);
   }

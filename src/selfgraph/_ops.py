@@ -7153,9 +7153,7 @@ async def _first_written(runner: Any, ns: str, ids: list[str]) -> dict[str, date
         if tid in traces or not tid.startswith("preference:"):
             continue
         edges = sorted(await _typed_edge_versions(runner, ns, tid, _is_preference_type), key=_revision)
-        ended = _dedup_list(e["props"]["invalidated_by"] for e in edges if e["props"].get("invalidated_by"))
-        retired = await _nodes_by_id(runner, ns, L_SOURCE_VERSION, ended)
-        cut = max((i + 1 for i, e in enumerate(edges) if e["props"].get("invalidated_by") in retired), default=0)
+        cut = max((i + 1 for i, e in enumerate(edges) if _by_source(e["props"].get("invalidated_by"))), default=0)
         if cut < len(edges):
             starts[tid] = from_iso(edges[cut]["props"]["created_at"])
     return starts
@@ -7176,9 +7174,9 @@ async def _written_by_hand(runner: Any, ns: str, ids: list[str], support: Mappin
         tid
         for tid, start in starts.items()
         if not any(
-            _known_by(start, from_iso(r.get("sourced_from")))
-            if r.get("sourced_from")
-            else r.get("created_at")
+            r.get("sourced_from")
+            and _known_by(start, from_iso(r["sourced_from"]))
+            or r.get("created_at")
             and _known_by(from_iso(r["created_at"]), start)
             and not _replaced_by(versions.get(r["source_version"]), start)
             for r in support.get(tid, [])

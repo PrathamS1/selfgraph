@@ -531,6 +531,36 @@ def test_an_erase_tells_who_rewrote_a_preference_after_a_source_retired_it():
         assert len(run(g.preferences.list()).items) == kept
 
 
+def test_a_preference_a_retired_source_states_again_goes_with_that_source():
+    g = fresh_graph("sources-revived-memory")
+    liked = {"subject_entity": "person:ann", "key": "company", "value_entity": "company:acme"}
+    facts = {"entities": PEOPLE[:2], "preferences": [liked]}
+    for source in ("crm", "wiki"):
+        run(g.insert.text("Ann likes Acme.", source_id=source, facts=facts))
+    run(g.sources.erase("crm"))
+    run(g.sources.retire("wiki"))
+    run(g.insert.text("Ann likes Acme.", source_id="wiki", facts=facts, replace_source=True))
+    assert len(run(g.preferences.list()).items) == 1
+    run(g.sources.retire("wiki"))
+    assert run(g.preferences.list()).items == []
+    erased = run(g.sources.erase("wiki")).erased
+    assert len([i for i in erased if i.startswith("preference:")]) == 1
+
+
+def test_a_preference_rewritten_by_hand_outlives_the_erase_of_the_sources_it_had():
+    g = fresh_graph("sources-rewritten-by-hand")
+    liked = {"subject_entity": "person:ann", "key": "company", "value_entity": "company:acme"}
+    facts = {"entities": PEOPLE[:2], "preferences": [liked]}
+    for source in ("crm", "wiki"):
+        run(g.insert.facts(facts, source_id=source))
+    run(g.sources.retire("wiki"))
+    run(g.sources.erase("crm"))
+    assert run(g.preferences.list()).items == []
+    run(g.insert.facts(facts))
+    run(g.sources.erase("wiki"))
+    assert len(run(g.preferences.list()).items) == 1
+
+
 @pytest.mark.parametrize("hand", ["api", "gateway"])
 def test_a_merge_and_its_unmerge_keep_apart_what_a_hand_and_a_source_wrote(hand):
     g = fresh_graph("sources-hand-merge")

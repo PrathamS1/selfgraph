@@ -142,6 +142,34 @@ function suite(spec: StoreSpec): void {
     }
   });
 
+  it("a preference a retired source states again goes with that source", async () => {
+    const g = open();
+    const liked = { subject_entity: "person:ann", key: "company", value_entity: "company:acme" };
+    const facts = { entities: PEOPLE.slice(0, 2), preferences: [liked] };
+    for (const source of ["crm", "wiki"]) await g.insert.text("Ann likes Acme.", { source_id: source, facts });
+    await g.sources.erase("crm");
+    await g.sources.retire("wiki");
+    await g.insert.text("Ann likes Acme.", { source_id: "wiki", facts, replace_source: true });
+    expect((await g.preferences.list()).items).toHaveLength(1);
+    await g.sources.retire("wiki");
+    expect((await g.preferences.list()).items).toEqual([]);
+    const { erased } = await g.sources.erase("wiki");
+    expect(erased.filter((id) => id.startsWith("preference:"))).toHaveLength(1);
+  });
+
+  it("a preference rewritten by hand outlives the erase of the sources it had", async () => {
+    const g = open();
+    const liked = { subject_entity: "person:ann", key: "company", value_entity: "company:acme" };
+    const facts = { entities: PEOPLE.slice(0, 2), preferences: [liked] };
+    for (const source of ["crm", "wiki"]) await g.insert.facts(facts, { source_id: source });
+    await g.sources.retire("wiki");
+    await g.sources.erase("crm");
+    expect((await g.preferences.list()).items).toEqual([]);
+    await g.insert.facts(facts);
+    await g.sources.erase("wiki");
+    expect((await g.preferences.list()).items).toHaveLength(1);
+  });
+
   it.each(["api", "gateway"])(
     "a merge and its unmerge keep apart what a hand and a source wrote (%s)",
     async (hand) => {
