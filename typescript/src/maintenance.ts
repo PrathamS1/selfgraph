@@ -333,7 +333,6 @@ export async function mergeRelations(
   if (!found.length) return [counts, false, null];
   const evidence: Evidence[] = [];
   const values: ops.StatedValues[] = [];
-  await ops.settleHand(runner, ns, await ops.evidenceRowsOf(runner, ns, [survivor, ...found.map((rel) => rel.id)]));
   for (const rel of found) {
     const rows = await ops.scan(ops.nodeListing(runner, ns, L_EVIDENCE, { equals: { target_id: rel.id } }));
     if (!rows.length && !rel.source_count) rows.push(ops.handRow(rel.properties));

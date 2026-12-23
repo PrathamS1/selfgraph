@@ -136,11 +136,8 @@ print(result.source_diff)  # kept, added, and retired relation ids
   came first. The graph keeps a record of the hand write next to the source's
   evidence; it is not listed as evidence and does not count in `source_count`.
   A relation that `relations.end` ended, and that a source then stated again, is
-  retired with that source. A relation written before SelfGraph kept that record
-  counts as written by hand when it is older than all its evidence. A hand write
-  that came after the source and changed nothing left no trace then, so write it
-  again to keep it. A [certified](trust.md#certification) relation stays current too, with a
-  `certified_kept` warning.
+  retired with that source. A [certified](trust.md#certification) relation
+  stays current too, with a `certified_kept` warning.
 - The older versions are marked replaced, so retrieval stops quoting their
   passages, except when reading `as_of` a time before the replacement.
 - A version whose `event_time` is before a version already stored is a

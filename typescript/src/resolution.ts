@@ -2800,7 +2800,6 @@ export async function mergeEntities(
   };
   const rowsOf = (target: string): Promise<Props[]> => ops.nodesWhere(runner, ns, L_EVIDENCE, "target_id", [target]);
   const raw = new Map<string, Props[]>();
-  await ops.settleHand(runner, ns, await ops.evidenceRowsOf(runner, ns, [...current.map((r) => r.id), absorbedId]));
   for (const r of current) {
     const rows = await rowsOf(r.id);
     raw.set(r.id, rows.length || r.source_count ? rows : [ops.handRow(r.properties)]);

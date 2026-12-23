@@ -3129,7 +3129,7 @@ async def sources_erase(graph):
     await g.insert.facts({"entities": people[1:2], "relations": [{**works, "properties": {"note": "x"}}]})
     stored = await g.store.match_nodes(g.namespace, "Evidence")
     values = sorted(row.get("values_json") or "" for row in stored)
-    by_hand = sorted([row["id"], row["target_id"], row["tracked"]] for row in stored if not row["source_id"])
+    by_hand = sorted([row["id"], row["target_id"]] for row in stored if not row["source_id"])
 
     def counts(r):
         return [r.dry_run, r.erased, r.source_versions, r.passages, r.evidence, r.deleted_entities]

@@ -2222,7 +2222,6 @@ async def merge_entities(
             for d in traces
         ],
     )
-    await _ops.settle_hand(runner, ns, await _ops.evidence_of(runner, ns, [*(r.id for r in current), absorbed_id]))
     raw = {
         r.id: await _evidence_rows(runner, ns, r.id) or ([] if r.source_count else [_ops.hand_row(r.properties)])
         for r in current

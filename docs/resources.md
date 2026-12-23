@@ -593,13 +593,8 @@ await graph.sources.erase("crm-export-2024")
   entity that only it wrote and that no kept relation, preference, or decision
   references. A fact or entity also written without a source stays, with
   `source_count` 0, and so do the values that write gave, whichever of the two
-  came first. In a graph written before SelfGraph recorded hand writes, one
-  counts as written by hand when it is older than all its evidence, or when a
-  history prune removed its first versions. A relation or entity written by hand
-  only after the source, with nothing changed, cannot be told apart there: check
-  `erased` with `dry_run=True`, and write what you want to keep again first. A decision that uses a deleted
-  relation as a step goes with it, as in `relations.delete`, and is listed in
-  `erased`. A relation that a deleted one had superseded under `max_count`
+  came first. A decision that uses a deleted relation as a step goes with it, as
+  in `relations.delete`, and is listed in `erased`. A relation that a deleted one had superseded under `max_count`
   comes back from its own start, as in `relations.delete`, and counts in
   `restored_relations`. An entity made with `entities.create` is never deleted, even when
   this source was its only mention: erase removes only what the source wrote,

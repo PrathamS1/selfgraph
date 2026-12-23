@@ -1200,8 +1200,7 @@ function addHandWrites(
  *
  * HAND as the evidence is a write without a source. A target with no evidence was written by hand, so nothing is
  * stored for one no source states. When a source first states a stored target with no evidence, the hand write is
- * recorded with it (see isHand), as is one on a target a source stated. Each new record on an entity or relation is
- * tracked: a hand write it knew of has its own record, where older rows need writtenByHand.
+ * recorded with it (see isHand), as is one on a target a source stated.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -1266,7 +1265,6 @@ async function planEvidence(
     const props = encodeEvidenceProps({ ns, id: evid, target_id: target, evidence: ev });
     if (statements.size !== 1 || !statements.has(DIRECT)) props.via = [...statements];
     Object.assign(props, valuesProps(gave.get(evid) ?? {}));
-    if (!["preference", "decision"].includes(lower(target.split(":", 1)[0]!))) props.tracked = true;
     if (made.has(evid)) props.created_at = made.get(evid)!;
     records.push([evid, props]);
     if (isHand(ev)) continue;
@@ -7620,6 +7618,8 @@ async function unstate(
  * evidence, settle the max_count endpoints only after those deletes so a fact they displaced comes back from its own
  * start, take the values only it stated off the facts that stay, then delete its evidence, passages, versions, and
  * node. A fact or entity also written without a source is kept, and so is an entity that a kept fact still references.
+ * Who first wrote a preference or decision that stays is recorded, as HAND or in the sourced_from of its other
+ * evidence, since erasing the source takes the proof away.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -7644,8 +7644,8 @@ export async function eraseSource(
   const targets = dedupList(rows.map((row) => row.target_id as string));
   const support = await evidenceRowsOf(runner, ns, targets);
   const others = [...support.values()].flat().filter((row) => (row.source_id ?? null) !== sourceId);
-  others.push(...(await settleHand(runner, ns, support, dryRun)));
-  const shared = new Set(others.map((row) => row.target_id as string));
+  const hand = await writtenByHand(runner, ns, targets, support);
+  const shared = new Set([...hand, ...others.map((row) => row.target_id as string)]);
   const kinds = new Map<string, string[]>([
     ["relation", []],
     ["preference", []],
@@ -7682,6 +7682,17 @@ export async function eraseSource(
     evidence: evidence.length,
   };
   if (dryRun) return counts;
+  const starts = await firstWritten(runner, ns, [...shared].sort(comparePy));
+  const told = others.flatMap((row): NodeRow[] => {
+    const start = starts.get(row.target_id as string);
+    if (start === undefined || hand.has(row.target_id as string)) return [];
+    return [[idOf(row), { ...row, sourced_from: toIso(start)! }]];
+  });
+  for (const tid of [...hand].sort(comparePy)) {
+    const row = encodeEvidenceProps({ ns, id: handId(tid), target_id: tid, evidence: HAND });
+    told.push([handId(tid), { ...row, created_at: toIso(starts.get(tid)!)! }]);
+  }
+  for (const batch of batches(told)) await runner.upsertNodes(ns, L_EVIDENCE, batch);
   const known = now();
   const retired = await removeSource(runner, ns, sourceId, known, known);
   const deleted = [await deleteRelations(runner, ns, kinds.get("relation")!, caps, "delete", false)];
@@ -7789,11 +7800,7 @@ export async function listSources(
  * @param ids (readonly string[]): the target ids.
  * @return (Map<string, Props[]>): the rows by target id, without the targets that have none.
  */
-export async function evidenceRowsOf(
-  runner: Runner,
-  ns: string,
-  ids: readonly string[],
-): Promise<Map<string, Props[]>> {
+async function evidenceRowsOf(runner: Runner, ns: string, ids: readonly string[]): Promise<Map<string, Props[]>> {
   const support = new Map<string, Props[]>();
   for (const row of await nodesWhere(runner, ns, L_EVIDENCE, "target_id", ids)) {
     const target = row.target_id as string;
@@ -7860,131 +7867,67 @@ async function statedElsewhere(runner: Runner, ns: string, sourceId: string, ids
 }
 
 /**
- * The ending of a hand write that relations.end ended and nobody but a source is known to have stated since.
- *
- * @param edges (readonly EdgeRow[]): the relation's versions since the hand write, oldest first.
- * @param rows (readonly Props[]): the relation's evidence.
- * @return (Props): the invalidated_at and invalidated_by the hand write ends with, both null when it stands.
- */
-function endedByHand(edges: readonly EdgeRow[], rows: readonly Props[]): Props {
-  const last = edges.map((e) => handRecord(e.props) === ENDED).lastIndexOf(true);
-  const next = last < 0 ? undefined : edges[last + 1];
-  const stands = next !== undefined && !rows.some((row) => row.created_at === next.props.created_at);
-  return { invalidated_at: last < 0 || stands ? null : edges[last]!.props.invalidated_at!, invalidated_by: null };
-}
-
-/**
- * Find, from the stored times, the facts and entities no current source stated when written, or rewritten since a
- * source retired.
- *
- * Preferences and decisions keep no record of a hand write, and entities and relations written by an older version
- * have none either (see isHand), so only times tell. A relation written by hand first and retired by a source since,
- * as older versions did, counts as ended. One whose first versions were compacted away counts as
- * written by hand, since nothing shows a source wrote it. Ids with the record are left out, as are relations and
- * entities whose evidence is all tracked.
+ * Read when some preferences and decisions were written, or rewritten since a source retired them.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
- * @param given (readonly string[]): the candidate ids.
+ * @param ids (readonly string[]): the candidate ids, of any kind.
+ * @return (Map<string, Date>): the time by id, without the ids of other kinds and those still retired.
+ */
+async function firstWritten(runner: Runner, ns: string, ids: readonly string[]): Promise<Map<string, Date>> {
+  const traces = await nodesById(runner, ns, L_TRACE, ids);
+  const starts = new Map<string, Date>();
+  for (const tid of ids) {
+    const trace = traces.get(tid);
+    if (trace !== undefined) {
+      starts.set(tid, fromIso(trace.created_at as string)!);
+      continue;
+    }
+    if (!tid.startsWith("preference:")) continue;
+    const edges = (await typedEdgeVersions(runner, ns, tid, isPreferenceType)).sort(
+      (a, b) => revisionOf(a) - revisionOf(b),
+    );
+    const ended = dedupList(
+      edges.map((e) => (e.props.invalidated_by as string | null | undefined) ?? "").filter((v) => v),
+    );
+    const retired = await nodesById(runner, ns, L_SOURCE_VERSION, ended);
+    const cut = edges.reduce((at, e, i) => (retired.has(e.props.invalidated_by as string) ? i + 1 : at), 0);
+    if (cut < edges.length) starts.set(tid, fromIso(edges[cut].props.created_at as string)!);
+  }
+  return starts;
+}
+
+/**
+ * Keep the preferences and decisions no current source stated when written, or rewritten since a source retired.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param ids (readonly string[]): the candidate ids.
  * @param support (ReadonlyMap<string, Props[]>): the evidence rows by target id.
- * @return (Map<string, Props>): by id, the stored properties of the hand write.
+ * @return (Set<string>): the ids written by hand.
  */
 async function writtenByHand(
   runner: Runner,
   ns: string,
-  given: readonly string[],
+  ids: readonly string[],
   support: ReadonlyMap<string, Props[]>,
-): Promise<Map<string, Props>> {
-  const unrecorded = given.filter((tid) => !(support.get(tid) ?? []).some(isHand));
-  const tracked = new Set(unrecorded.filter((tid) => support.get(tid)?.every((r) => r.tracked)));
-  const traces = await nodesById(runner, ns, L_TRACE, unrecorded);
-  const starts = new Map<string, Props>();
-  const hand = new Map<string, Props>();
-  const earlier = new Map<string, Props>();
-  const others: string[] = [];
-  for (const tid of unrecorded) {
-    const kind = lower(tid.split(":", 1)[0]!);
-    if (kind !== "preference" && tracked.has(tid)) continue;
-    const trace = traces.get(tid);
-    if (trace !== undefined) starts.set(tid, trace);
-    else if (kind !== "preference" && kind !== "relation") others.push(tid);
-    else {
-      const keep = kind === "preference" ? isPreferenceType : isRelationType;
-      const edges = (await typedEdgeVersions(runner, ns, tid, keep)).sort((a, b) => revisionOf(a) - revisionOf(b));
-      const ended = dedupList(
-        edges.map((e) => (e.props.invalidated_by as string | null | undefined) ?? "").filter((v) => v),
-      );
-      const retired = await nodesById(runner, ns, L_SOURCE_VERSION, ended);
-      const cut = edges.reduce((at, e, i) => (retired.has(e.props.invalidated_by as string) ? i + 1 : at), 0);
-      if (kind === "relation" && cut > 0) {
-        const endedAt = edges[cut - 1]!.props.invalidated_at!;
-        earlier.set(tid, { ...edges[0]!.props, invalidated_at: endedAt, invalidated_by: null });
-      }
-      if (cut === edges.length || (tracked.has(tid) && cut === 0)) continue;
-      const first = { ...edges[cut]!.props, ...endedByHand(edges.slice(cut), support.get(tid) ?? []) };
-      const pruned = kind === "relation" && cut === 0 && revisionOf(edges[0]!) > 1;
-      (pruned ? hand : starts).set(tid, first);
-    }
-  }
-  for (const [eid, node] of await nodesById(runner, ns, L_ENTITY, others)) {
-    const [first] = loadsStored<PropertyVersion[]>(node, "history_json", [], "array");
-    starts.set(eid, first === undefined ? node : { ...node, properties_json: dumps(first.properties) });
-  }
+): Promise<Set<string>> {
+  const starts = await firstWritten(runner, ns, ids);
   const versions = await evidenceVersions(
     runner,
     ns,
-    [...new Set([...earlier.keys(), ...starts.keys()])].flatMap((tid) => support.get(tid) ?? []),
+    [...starts.keys()].flatMap((tid) => support.get(tid) ?? []),
   );
-  for (const [tid, props] of [...earlier, ...starts]) {
-    const start = fromIso(props.created_at as string)!;
-    const stated = (support.get(tid) ?? []).some(
-      (r) =>
-        r.created_at &&
-        knownBy(fromIso(r.created_at as string), start) &&
-        !replacedBy(versions.get(r.source_version as string), start),
+  const hand = new Set<string>();
+  for (const [tid, start] of starts) {
+    const stated = (support.get(tid) ?? []).some((r) =>
+      r.sourced_from
+        ? knownBy(start, fromIso(r.sourced_from as string)!)
+        : r.created_at &&
+          knownBy(fromIso(r.created_at as string), start) &&
+          !replacedBy(versions.get(r.source_version as string), start),
     );
-    if (!stated) hand.set(tid, props);
-  }
-  return hand;
-}
-
-/**
- * Record the hand writes that only times show, before evidence they are told by moves or goes, and before any row is
- * marked tracked, so a run cut off part way finds the rest again.
- *
- * @param runner (Runner): the graph runner.
- * @param ns (string): the namespace.
- * @param support (ReadonlyMap<string, Props[]>): the evidence rows by target id.
- * @param dryRun (boolean): only find them and write nothing.
- * @return (Props[]): the evidence row that records each one.
- */
-export async function settleHand(
-  runner: Runner,
-  ns: string,
-  support: ReadonlyMap<string, Props[]>,
-  dryRun = false,
-): Promise<Props[]> {
-  const found = await writtenByHand(runner, ns, [...support.keys()].sort(comparePy), support);
-  const hand = [...found]
-    .sort(([a], [b]) => comparePy(a, b))
-    .map(([tid, props]) => ({
-      ...encodeEvidenceProps({
-        ns,
-        id: handId(tid, handRecord(props)),
-        target_id: tid,
-        evidence: handRecord(props),
-      }),
-      ...valuesProps(handValues(props)),
-      tracked: true,
-      created_at: props.created_at!,
-    }));
-  if (!dryRun) {
-    const told = [...support.values()].flat().filter((r) => !r.tracked);
-    for (const rows of [hand, told.map((r) => ({ ...r, tracked: true }))]) {
-      for (const batch of batches(rows.map((row): NodeRow => [idOf(row), row]))) {
-        await runner.upsertNodes(ns, L_EVIDENCE, batch);
-      }
-    }
+    if (!stated) hand.add(tid);
   }
   return hand;
 }
@@ -8304,7 +8247,7 @@ async function supersedeSource(
   const warnings: InsertWarning[] = [];
   const sourceless = candidates.filter((rid) => !(support.get(rid) ?? []).some(active));
   const hand = await writtenByHand(runner, ns, sourceless, support);
-  const unstated = sourceless.filter((rid) => !hand.has(rid) || handRecord(hand.get(rid)!) === ENDED);
+  const unstated = sourceless.filter((rid) => !hand.has(rid));
   const traces = await nodesById(runner, ns, L_TRACE, unstated);
   const stances: EdgeRow[] = [];
   const ended = { invalidated_at: toIso(at), invalidated_by: by, invalidated_known_at: toIso(known) };

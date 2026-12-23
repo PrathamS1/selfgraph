@@ -4239,7 +4239,7 @@ async function sourcesErase(graph: SelfGraph): Promise<object> {
   const values = stored.map((row) => (row.values_json as string | undefined) ?? "").sort(comparePy);
   const byHand = stored
     .filter((row) => !row.source_id)
-    .map((row) => [row.id as string, row.target_id, row.tracked] as const)
+    .map((row) => [row.id as string, row.target_id] as const)
     .sort((a, b) => comparePy(a[0], b[0]));
   const counts = (r: SourceEraseResult) => [
     r.dry_run,
