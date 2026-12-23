@@ -125,17 +125,21 @@ function suite(spec: StoreSpec): void {
     expect(await kept()).toEqual(hand ? [1, ["completed"]] : [0, []]);
   });
 
-  it.each([true, false])("erase tells who rewrote a preference after a source retired it (%s)", async (hand) => {
-    const g = open();
+  it("erase tells who rewrote a preference after a source retired it", async () => {
     const liked = { subject_entity: "person:ann", key: "company", value_entity: "company:acme" };
     const facts = { entities: PEOPLE.slice(0, 2), preferences: [liked] };
-    await g.insert.facts(facts, { source_id: "crm" });
-    await g.sources.retire("crm");
-    for (const source of [hand ? null : "wiki", "hr", "ops"]) {
-      await g.insert.facts(facts, source === null ? {} : { source_id: source });
+    for (const [writers, kept] of [
+      [[], 1],
+      [["wiki"], 0],
+    ] as const) {
+      const g = open();
+      await g.insert.facts(facts, { source_id: "crm" });
+      await g.sources.retire("crm");
+      if (!writers.length) await g.insert.facts(facts);
+      for (const source of [...writers, "hr", "ops"]) await g.insert.facts(facts, { source_id: source });
+      for (const source of ["crm", ...writers, "hr", "ops"]) await g.sources.erase(source);
+      expect((await g.preferences.list()).items).toHaveLength(kept);
     }
-    for (const source of hand ? ["crm", "hr", "ops"] : ["crm", "wiki", "hr", "ops"]) await g.sources.erase(source);
-    expect((await g.preferences.list()).items).toHaveLength(hand ? 1 : 0);
   });
 
   it.each(["api", "gateway"])(

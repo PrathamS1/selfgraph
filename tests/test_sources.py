@@ -517,18 +517,18 @@ def test_a_preference_and_decision_written_by_hand_outlive_an_erased_source():
     assert kept() == (0, [])
 
 
-@pytest.mark.parametrize("hand", [True, False])
-def test_an_erase_tells_who_rewrote_a_preference_after_a_source_retired_it(hand):
-    g = fresh_graph("sources-rewritten-memory")
+def test_an_erase_tells_who_rewrote_a_preference_after_a_source_retired_it():
     liked = {"subject_entity": "person:ann", "key": "company", "value_entity": "company:acme"}
     facts = {"entities": PEOPLE[:2], "preferences": [liked]}
-    run(g.insert.facts(facts, source_id="crm"))
-    run(g.sources.retire("crm"))
-    for source in (None if hand else "wiki", "hr", "ops"):
-        run(g.insert.facts(facts, source_id=source))
-    for source in ("crm", "hr", "ops") if hand else ("crm", "wiki", "hr", "ops"):
-        run(g.sources.erase(source))
-    assert len(run(g.preferences.list()).items) == hand
+    for writer, kept in ((None, 1), ("wiki", 0)):
+        g = fresh_graph("sources-rewritten-memory")
+        run(g.insert.facts(facts, source_id="crm"))
+        run(g.sources.retire("crm"))
+        for source in (writer, "hr", "ops"):
+            run(g.insert.facts(facts, source_id=source))
+        for source in filter(None, ("crm", writer, "hr", "ops")):
+            run(g.sources.erase(source))
+        assert len(run(g.preferences.list()).items) == kept
 
 
 @pytest.mark.parametrize("hand", ["api", "gateway"])
