@@ -1,11 +1,20 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes, randomInt } from "node:crypto";
 
-import { ConflictError, NotFoundError, RETYPE_HINT, StoreError, TransientError, ValidationError } from "./errors.js";
+import {
+  ConflictError,
+  errorReason,
+  NotFoundError,
+  RETYPE_HINT,
+  StoreError,
+  TransientError,
+  ValidationError,
+} from "./errors.js";
 import * as ids from "./ids.js";
 import { casefold, unfold } from "./internal/casefold.js";
 import { warnSchema } from "./internal/execution.js";
 import { dumps, loads, loadsStored } from "./internal/json.js";
+import { log } from "./internal/log.js";
 import { comparePy, deepEqual, isPlainObject, pyRepr, pyStrip, utf8 } from "./internal/py.js";
 import { endOfMilli, epochMicros, fromIso, jsonIso, now, toIso } from "./internal/time.js";
 import { ALNUM_CLASS, lower } from "./internal/unicode.js";
@@ -1287,12 +1296,13 @@ async function planEvidence(
 
 /**
  * Record an insert's source-level evidence for the preferences and decisions it stated, so replace_source can
- * retire one that only replaced versions stated.
+ * retire one that only replaced versions stated. A write without a source is recorded, as HAND, for the ones that
+ * have evidence: one with none was written by hand.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param targets (Iterable<string>): the preference and decision ids.
- * @param evidence (readonly Evidence[]): the insert's source-level evidence.
+ * @param evidence (readonly Evidence[]): the insert's source-level evidence, empty for a write without a source.
  * @param known (Date): the write's timestamp.
  * @return (Promise<void>): nothing.
  */
@@ -1303,7 +1313,9 @@ export async function recordEvidence(
   evidence: readonly Evidence[],
   known: Date,
 ): Promise<void> {
-  const items = [...targets].flatMap((t) => evidence.map((ev) => [t, ev] as const));
+  const stated = evidence.length ? targets : (await evidenceRowsOf(runner, ns, [...targets])).keys();
+  const stating = evidence.length ? evidence : [HAND];
+  const items = [...stated].flatMap((t) => stating.map((ev) => [t, ev] as const));
   const [records] = await planEvidence(runner, ns, items, new Set(), { count: false });
   await writeEvidence(runner, ns, records, known);
 }
@@ -1505,7 +1517,8 @@ async function prefetchEndpoints(
   let present: Set<string>;
   try {
     present = await probe(ns, L_ENTITY, [...batch]);
-  } catch {
+  } catch (exc) {
+    log(`batch endpoint lookup failed, so endpoints are checked one at a time: ${errorReason(exc)}`, "info");
     return [end, null];
   }
   for (const eid of batch) if (present.has(eid)) known.add(eid);
@@ -7894,7 +7907,8 @@ async function firstWritten(runner: Runner, ns: string, ids: readonly string[]):
 }
 
 /**
- * Keep the preferences and decisions no current source stated when written, or rewritten since a source retired.
+ * Keep the preferences and decisions with the record of a hand write, and those no current source stated when
+ * written, or rewritten since a source retired.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -7916,14 +7930,15 @@ async function writtenByHand(
   );
   const hand = new Set<string>();
   for (const [tid, start] of starts) {
-    const stated = (support.get(tid) ?? []).some(
+    const rows = support.get(tid) ?? [];
+    const stated = rows.some(
       (r) =>
         (r.sourced_from && knownBy(start, fromIso(r.sourced_from as string))) ||
         (r.created_at &&
           knownBy(fromIso(r.created_at as string), start) &&
           !replacedBy(versions.get(r.source_version as string), start)),
     );
-    if (!stated) hand.add(tid);
+    if (rows.some(isHand) || !stated) hand.add(tid);
   }
   return hand;
 }
@@ -8830,6 +8845,7 @@ export async function createPreference(
     const given = preferenceIdentity({ ...prior, subject_entity, stance, key, value_entity });
     requireSamePreference(pid, preferenceIdentity(prior), given);
     props.revision = prior.revision + 1;
+    await recordEvidence(runner, ns, [pid], [], fromIso(props.created_at as string)!);
   }
   const ends = { value_entity: args.value_entity, profile_id: profileId, stance: args.stance };
   const written = await writePreferenceVersion(runner, ns, ends, props, false);

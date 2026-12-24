@@ -174,7 +174,7 @@ print(result.source_diff)  # kept, added, and retired relation ids
   a `fact_retired_by_source` warning. A preference stops being current, and a decision is
   marked `reversed`.
   - One backed by another current source stays.
-  - One written without a source is never touched, even after a source states it too.
+  - One also written without a source is never touched, whichever of the two came first.
   - A hand edit, such as `preferences.update`, records no evidence, so it does not keep one
     a source stated.
   - When a stance is retired this way, the opposite one it had superseded is current again

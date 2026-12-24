@@ -517,6 +517,28 @@ def test_a_preference_and_decision_written_by_hand_outlive_an_erased_source():
     assert kept() == (0, [])
 
 
+@pytest.mark.parametrize("way", ["erase", "retire", "edit", "sync"])
+def test_a_preference_and_decision_written_by_hand_after_a_source_outlive_it(way):
+    g = fresh_graph("sources-memory-hand")
+    liked = {"subject_entity": "person:ann", "key": "company", "value_entity": "company:acme"}
+    facts = {"entities": PEOPLE[:2], "preferences": [liked], "decisions": [{"title": "Join Acme"}]}
+    run(g.insert.text("crm: Ann likes Acme.", source_id="crm", facts=facts))
+    run(g.insert.facts(facts))
+    assert _forget(g, "crm", way).warnings == []
+    assert len(run(g.preferences.list()).items) == 1
+    assert [d.status for d in run(g.decisions.list()).items] == ["completed"]
+
+
+def test_a_preference_created_again_by_hand_outlives_the_source_that_first_stated_it():
+    g = fresh_graph("sources-memory-created")
+    liked = {"subject_entity": "person:ann", "key": "company", "value_entity": "company:acme"}
+    run(g.insert.facts({"entities": PEOPLE[:2], "preferences": [liked]}, source_id="crm"))
+    run(g.preferences.create(**liked, stance="disinterest"))
+    run(g.preferences.create(**liked))
+    run(g.sources.erase("crm"))
+    assert [p.stance for p in run(g.preferences.list()).items] == ["preference"]
+
+
 def test_an_erase_tells_who_rewrote_a_preference_after_a_source_retired_it():
     liked = {"subject_entity": "person:ann", "key": "company", "value_entity": "company:acme"}
     facts = {"entities": PEOPLE[:2], "preferences": [liked]}

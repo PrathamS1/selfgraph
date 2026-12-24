@@ -125,6 +125,30 @@ function suite(spec: StoreSpec): void {
     expect(await kept()).toEqual(hand ? [1, ["completed"]] : [0, []]);
   });
 
+  it.each(["erase", "retire", "edit", "sync"] as const)(
+    "a preference and decision written by hand after a source outlive it (%s)",
+    async (way) => {
+      const g = open();
+      const liked = { subject_entity: "person:ann", key: "company", value_entity: "company:acme" };
+      const facts = { entities: PEOPLE.slice(0, 2), preferences: [liked], decisions: [{ title: "Join Acme" }] };
+      await g.insert.text("crm: Ann likes Acme.", { source_id: "crm", facts });
+      await g.insert.facts(facts);
+      expect((await forget(g, "crm", way)).warnings).toEqual([]);
+      expect((await g.preferences.list()).items).toHaveLength(1);
+      expect((await g.decisions.list()).items.map((d) => d.status)).toEqual(["completed"]);
+    },
+  );
+
+  it("a preference created again by hand outlives the source that first stated it", async () => {
+    const g = open();
+    const liked = { subject_entity: "person:ann", key: "company", value_entity: "company:acme" };
+    await g.insert.facts({ entities: PEOPLE.slice(0, 2), preferences: [liked] }, { source_id: "crm" });
+    await g.preferences.create("person:ann", "company", "company:acme", { stance: "disinterest" });
+    await g.preferences.create("person:ann", "company", "company:acme");
+    await g.sources.erase("crm");
+    expect((await g.preferences.list()).items.map((p) => p.stance)).toEqual(["preference"]);
+  });
+
   it("erase tells who rewrote a preference after a source retired it", async () => {
     const liked = { subject_entity: "person:ann", key: "company", value_entity: "company:acme" };
     const facts = { entities: PEOPLE.slice(0, 2), preferences: [liked] };
