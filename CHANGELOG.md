@@ -10,6 +10,10 @@ under Unreleased here.
 
 ## Unreleased
 
+### Fixed
+
+- A relation, preference, or decision also written without a source stays when a source that states it is edited, retired, or erased, whichever of the two came first; `sources.erase` also keeps the entities and the values that write gave (#1843).
+
 ## 0.4.0
 
 ### Added
@@ -74,7 +78,6 @@ None.
 
 ### Fixed
 
-- A relation written without a source stays current when a source that states it too is edited, retired, or erased, and `sources.erase` keeps it with its entities and the values it gave; `sources.erase` also keeps a preference or decision written without a source (#1843).
 - A long-lived process on a Kuzu file no longer crashes after relations are added and deleted: SelfGraph saves the log by closing and reopening the database in place of Kuzu's automatic checkpoint. A `CHECKPOINT` that runs out of memory no longer empties documents (#1857).
 - The `mcp` extra asks for `mcp>=2.2,<2.4`: `mcp` 2.4.0 changed a tool schema and the error for a request with a lone surrogate (#1833).
 - Supersede, `replace_source`, and source withdrawal keep exactly one current relation, preference, or decision (#887, #1020, #1024, #1082, #1219).
