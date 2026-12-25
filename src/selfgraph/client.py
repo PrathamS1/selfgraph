@@ -2346,6 +2346,8 @@ class SelfGraph:
                 found.extend(await judgment(created_at))
             report(1)
 
+            values = _ops.stated_facts(resolved.preferences)
+            by_hand = await _ops.hand_facts(tx, ns, values, base_evidence)
             preferences = await _ops.upsert_preferences(
                 tx,
                 ns,
@@ -2399,7 +2401,10 @@ class SelfGraph:
 
             report(3)
             stated = {*(p.id for p in preferences), *(d.id for d in decisions)}
-            await _ops.record_evidence(tx, ns, stated, base_evidence, created_at)
+            changed = {p.id for p in preferences if p.created_at >= created_at}
+            await _ops.write_hand_facts(tx, ns, by_hand, stated)
+            given = {t: _ops._said(v, created_at, t in changed) for t, v in values.items()}
+            await _ops.record_evidence(tx, ns, stated, base_evidence, created_at, given)
 
             merges = []
             if resolution is not None:

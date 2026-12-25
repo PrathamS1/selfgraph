@@ -1093,7 +1093,12 @@ export function movedVia(row: Props, statements: readonly string[]): string[] {
 export interface StatedValues {
   properties?: JsonObject;
   aliases?: string[];
+  /** What was stated for a preference by key, oldest first. */
+  said?: Record<string, Statement[]>;
 }
+
+/** One value stated for a preference, when it was, and the merges that rewrote the entity id it names. */
+type Statement = [value: unknown, at: string, via: string[]];
 
 /**
  * The property values and aliases one statement gave a target, as its evidence record keeps them.
@@ -1108,19 +1113,216 @@ export function statedValues(properties?: Props | null, aliases: readonly string
 }
 
 /**
- * Add one statement's values to those an evidence record holds, a later property value winning.
+ * Add one statement's values to those an evidence record holds, a later property value winning. The values of a
+ * preference are all kept, oldest first, a repeated one only when stating it changed the preference.
  *
  * @param held (StatedValues): the values held.
- * @param more (StatedValues): the values added.
- * @return (StatedValues): properties and aliases, each left out when empty.
+ * @param more (StatedValues & { changed?: boolean }): the values added.
+ * @return (StatedValues): properties, aliases, and said, each left out when empty.
  */
-function addValues(held: StatedValues, more: StatedValues): StatedValues {
+function addValues(held: StatedValues, more: StatedValues & { changed?: boolean }): StatedValues {
   const properties = { ...held.properties, ...more.properties };
   const aliases = dedupList([...(held.aliases ?? []), ...(more.aliases ?? [])]);
+  const said = { ...held.said };
+  for (const [key, given] of Object.entries(more.said ?? {})) {
+    const old = said[key] ?? [];
+    if (more.changed || !old.length || !deepEqual(old.at(-1)![0], given.at(-1)![0])) said[key] = [...old, ...given];
+  }
   return {
     ...(Object.keys(properties).length ? { properties } : {}),
     ...(aliases.length ? { aliases } : {}),
+    ...(Object.keys(said).length ? { said } : {}),
   };
+}
+
+type FactKind = "preference";
+
+const FACT_FIELDS: Record<FactKind, readonly string[]> = {
+  preference: ["strength", "about_entity"],
+};
+const REF_FIELDS: readonly string[] = ["about_entity"];
+
+/**
+ * The own fields and property values a preference gives, a property under the key properties.<name>.
+ *
+ * @param kind (FactKind): preference.
+ * @param fact (object): the fact's fields. A null one is not stated, and a null property clears its key.
+ * @return (JsonObject): the values by key.
+ */
+function factValues(kind: FactKind, fact: object): JsonObject {
+  const given = fact as Props;
+  const own = FACT_FIELDS[kind].filter((k) => (given[k] ?? null) !== null).map((k) => [k, given[k]]);
+  const properties = Object.entries((given.properties as Props | null) ?? {}).map(([k, v]) => [`properties.${k}`, v]);
+  return canonProps(Object.fromEntries([...own, ...properties]));
+}
+
+/**
+ * Put a preference's values in the form its evidence record keeps.
+ *
+ * @param values (JsonObject): the values, as factValues gives them.
+ * @param at (Date | string): when they were stated.
+ * @param changed (boolean): stating them changed the stored fact.
+ * @return (StatedValues & { changed: boolean }): the values for addValues.
+ */
+export function saying(values: JsonObject, at: Date | string, changed: boolean): StatedValues & { changed: boolean } {
+  const time = typeof at === "string" ? at : toIso(at)!;
+  const said = Object.entries(values).map(([k, v]): [string, Statement[]] => [k, [[v, time, []]]]);
+  return { said: Object.fromEntries(said), changed };
+}
+
+/**
+ * The values an insert states for each preference, for recordEvidence to keep.
+ *
+ * @param preferences (readonly ParsedPreferenceInput[]): the preferences to write.
+ * @return (Map<string, JsonObject>): the values by preference id.
+ */
+export function statedFacts(preferences: readonly ParsedPreferenceInput[]): Map<string, JsonObject> {
+  const given = new Map<string, JsonObject>();
+  for (const p of preferences) {
+    const pid = p.id || ids.preferenceId(p.subject_entity, p.stance, p.key, p.value_entity);
+    given.set(pid, { ...given.get(pid), ...factValues("preference", p) });
+  }
+  return given;
+}
+
+/**
+ * Build the record of the hand write of each stored preference with no evidence, before a source writes over the
+ * values its versions gave.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param targets (readonly string[]): the preference ids the write is about to state.
+ * @param evidence (readonly Evidence[]): the write's source-level evidence, empty for a write without a source.
+ * @return (Promise<NodeRow[]>): the evidence ids and properties to write, none for a write without a source.
+ */
+export async function handFacts(
+  runner: Runner,
+  ns: string,
+  targets: readonly string[],
+  evidence: readonly Evidence[],
+): Promise<NodeRow[]> {
+  if (!targets.length || !evidence.length) return [];
+  const sorted = [...targets].sort(comparePy);
+  const backed = await evidenceRowsOf(runner, ns, sorted);
+  const alone = sorted.filter((tid) => !backed.has(tid));
+  const records: NodeRow[] = [];
+  for (const [tid, start] of await firstWritten(runner, ns, alone)) {
+    let said: StatedValues = {};
+    const versions = await typedEdgeVersions(runner, ns, tid, isPreferenceType);
+    for (const { props } of versions.sort((a, b) => revisionOf(a) - revisionOf(b))) {
+      const properties = loadsStored<JsonObject>(props, "properties_json", {}, "object");
+      const dropped = Object.fromEntries(Object.keys(said.said ?? {}).map((k) => [k, null]));
+      const values = { ...dropped, ...factValues("preference", { ...props, properties }) };
+      said = addValues(said, saying(values, props.created_at as string, false));
+    }
+    const row = encodeEvidenceProps({ ns, id: handId(tid), target_id: tid, evidence: HAND });
+    records.push([handId(tid), { ...row, ...valuesProps(said), created_at: toIso(start)! }]);
+  }
+  return records;
+}
+
+/**
+ * Store the records of hand writes handFacts built, for the preferences a source then wrote.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param records (readonly NodeRow[]): the evidence ids and properties to write.
+ * @param stated (ReadonlySet<string>): the ids the source wrote.
+ * @return (Promise<void>): nothing.
+ */
+export async function writeHandFacts(
+  runner: Runner,
+  ns: string,
+  records: readonly NodeRow[],
+  stated: ReadonlySet<string>,
+): Promise<void> {
+  for (const batch of batches(records.filter(([, row]) => stated.has(row.target_id as string)))) {
+    await runner.upsertNodes(ns, L_EVIDENCE, batch);
+  }
+}
+
+/**
+ * Add a hand update to the values the record of a preference's hand write keeps, when it has one.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param target (string): the preference id.
+ * @param values (JsonObject): the values set, as factValues gives them, null for one cleared.
+ * @param at (string): the update's timestamp.
+ * @return (Promise<void>): nothing.
+ */
+async function editHandFact(runner: Runner, ns: string, target: string, values: JsonObject, at: string) {
+  const row = await runner.getNode(ns, L_EVIDENCE, handId(target));
+  if (row === null) return;
+  const said = addValues(evidenceValues(row), saying(values, at, true));
+  await runner.upsertNode(ns, L_EVIDENCE, idOf(row), { ...row, ...valuesProps(said) });
+}
+
+/**
+ * Point the entity ids the evidence of some preferences keeps at the ids those entities now have. A new entity type
+ * also reaches the evidence of other preferences, as no merge record leads erase to the new id.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param targets (Iterable<string>): the preference ids.
+ * @param renamed (ReadonlyMap<string, string>): each entity id to its new id.
+ * @param merge (string | null): the merge that moves them, or null for a new entity type.
+ * @param back (boolean): undo the merge, which gives back only the ids it moved.
+ * @return (Promise<void>): nothing.
+ */
+export async function renameStatedRefs(
+  runner: Runner,
+  ns: string,
+  targets: Iterable<string>,
+  renamed: ReadonlyMap<string, string>,
+  merge: string | null = null,
+  back = false,
+): Promise<void> {
+  const move = ([ref, at, via]: Statement): Statement => {
+    const to = renamed.get(ref as string);
+    if (to === undefined || (back && via.at(-1) !== merge)) return [ref, at, via];
+    return [to, at, back ? via.slice(0, -1) : merge === null ? via : [...via, merge]];
+  };
+  let rows = await nodesWhere(runner, ns, L_EVIDENCE, "target_id", [...new Set(targets)].sort(comparePy));
+  if (merge === null) {
+    rows = rows.filter((row) => !renamed.has(row.ref as string));
+    rows.push(...(await nodesWhere(runner, ns, L_EVIDENCE, "ref", [...renamed.keys()].sort(comparePy))));
+  }
+  const changed: NodeRow[] = [];
+  for (const row of rows) {
+    const values = evidenceValues(row);
+    const old = values.said ?? {};
+    const said = Object.fromEntries(
+      Object.entries(old).map(([k, given]) => [k, REF_FIELDS.includes(k) ? given.map(move) : given]),
+    );
+    if (!deepEqual(said, old)) changed.push([idOf(row), { ...row, ...valuesProps({ ...values, said }) }]);
+  }
+  for (const batch of batches(changed)) await runner.upsertNodes(ns, L_EVIDENCE, batch);
+}
+
+/**
+ * Add to evidence rows about to be stored the preference values the rows they replace hold, oldest first.
+ *
+ * @param runner (GraphPrimitives): the graph runner.
+ * @param ns (string): the namespace.
+ * @param rows (readonly NodeRow[]): the evidence ids and properties to write.
+ * @return (Promise<NodeRow[]>): the same rows with both sets of values.
+ */
+export async function joinSaid(runner: GraphPrimitives, ns: string, rows: readonly NodeRow[]): Promise<NodeRow[]> {
+  const saying = rows.filter(([, row]) => evidenceValues(row).said).map(([evid]) => evid);
+  const stored = await nodesById(runner, ns, L_EVIDENCE, saying);
+  return rows.map(([evid, row]) => {
+    const values = evidenceValues(row);
+    const had = stored.has(evid) ? evidenceValues(stored.get(evid)!).said : undefined;
+    if (had === undefined) return [evid, row];
+    const both: Record<string, Statement[]> = {};
+    for (const key of Object.keys({ ...had, ...values.said })) {
+      const all = [...(had[key] ?? []), ...(values.said![key] ?? [])];
+      const once = all.filter((s, i) => !all.slice(0, i).some((t) => deepEqual(s, t)));
+      both[key] = once.sort((a, b) => comparePy(a[1], b[1]));
+    }
+    return [evid, { ...row, ...valuesProps({ ...values, said: both }) }];
+  });
 }
 
 /**
@@ -1140,7 +1342,11 @@ export function evidenceValues(props: Props): StatedValues {
  * @return (Props): values_json, or nothing.
  */
 function valuesProps(values: StatedValues): Props {
-  return Object.keys(values).length ? { values_json: dumps(values) } : {};
+  const named = REF_FIELDS.flatMap((key) => (values.said?.[key] ?? []).filter(([ref]) => ref !== null)).at(-1);
+  return {
+    ...(Object.keys(values).length ? { values_json: dumps(values) } : {}),
+    ...(named ? { ref: named[0] } : {}),
+  };
 }
 
 const WITNESS_FROM = 16;
@@ -1370,7 +1576,7 @@ async function planEvidence(
     const entry = pending.get(evid) ?? ([target, ev, new Set<string>()] as const);
     for (const statement of via === null ? [DIRECT] : via[i]!) entry[2].add(statement);
     pending.set(evid, entry);
-    if (values !== null) gave.set(evid, addValues(gave.get(evid) ?? {}, values[i]!));
+    if (values !== null) gave.set(evid, gave.has(evid) ? addValues(gave.get(evid)!, values[i]!) : values[i]!);
   });
   const known = [...pending].filter(([, [target]]) => !newTargets.has(target)).map(([evid]) => evid);
   const stored = await nodesById(runner, ns, L_EVIDENCE, known);
@@ -1416,7 +1622,7 @@ async function planEvidence(
     }
     const props = encodeEvidenceProps({ ns, id: evid, target_id: target, evidence: ev });
     if (statements.size !== 1 || !statements.has(DIRECT)) props.via = [...statements];
-    Object.assign(props, valuesProps(gave.get(evid) ?? {}));
+    Object.assign(props, valuesProps(addValues({}, gave.get(evid) ?? {})));
     Object.assign(props, made.get(evid));
     records.push([evid, props]);
     if (isHand(ev)) continue;
@@ -9116,6 +9322,8 @@ export type SourceErased = Omit<SourceEraseResult, "source_id" | "dry_run">;
  * @param ns (string): the namespace.
  * @param eids (readonly string[]): the entity ids.
  * @param gone (ReadonlySet<string>): the relation, preference, and decision ids that do not count.
+ * @param refs (ReadonlyMap<string, string | null>): the about_entity each preference an erase changes is left with; any
+ *   other keeps its stored one.
  * @return (Set<string>): the entity ids to keep.
  */
 async function entitiesHeld(
@@ -9123,6 +9331,7 @@ async function entitiesHeld(
   ns: string,
   eids: readonly string[],
   gone: ReadonlySet<string>,
+  refs: ReadonlyMap<string, string | null>,
 ): Promise<Set<string>> {
   if (!eids.length) return new Set();
   const wanted = new Set(eids);
@@ -9143,12 +9352,14 @@ async function entitiesHeld(
     for (const eid of [owners.get(edge.from_id) ?? edge.from_id, edge.to_id]) if (wanted.has(eid)) held.add(eid);
   }
   for (const edge of considered) if (!gone.has(edge.from_id)) held.add(edge.to_id);
-  for (const edge of about) if (!gone.has(idOf(edge.props))) held.add(edge.props.about_entity as string);
+  const left = new Set([...gone, ...refs.keys()]);
+  for (const edge of about) if (!left.has(idOf(edge.props))) held.add(edge.props.about_entity as string);
   for (const key of ["actor_entity", "outcome_entity"]) {
     for (const row of await nodesWhere(runner, ns, L_TRACE, key, eids)) {
       if (!gone.has(idOf(row))) held.add(row[key] as string);
     }
   }
+  for (const ref of refs.values()) if (ref !== null && wanted.has(ref)) held.add(ref);
   return held;
 }
 
@@ -9302,6 +9513,116 @@ async function unstate(
 }
 
 /**
+ * Find the stored entity each entity id now stands for: itself, or the one merges folded it into.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param eids (readonly string[]): the entity ids.
+ * @return (Promise<Map<string, string>>): each id to the stored entity's, an id of no stored entity left out.
+ */
+async function mergedInto(runner: Runner, ns: string, eids: readonly string[]): Promise<Map<string, string>> {
+  const found = new Map(eids.map((eid) => [eid, eid]));
+  const seen = new Set<string>();
+  const sorted = (ids: Iterable<string>) => [...new Set(ids)].sort(comparePy);
+  for (let pending = [...found]; pending.length; ) {
+    const held = await nodesById(runner, ns, L_ENTITY, sorted(pending.map(([, to]) => to)));
+    pending = pending.filter(([, to]) => !held.has(to) && !seen.has(to));
+    for (const [, to] of pending) seen.add(to);
+    const rows = await nodesWhere(runner, ns, L_MERGE, "absorbed_id", sorted(pending.map(([, to]) => to)));
+    const live = rows.filter((row) => !row.reverted_at);
+    live.sort((a, b) => comparePy(a.created_at as string, b.created_at as string));
+    const into = new Map(live.map((row) => [row.absorbed_id as string, row.survivor_id as string]));
+    pending = pending.flatMap(([eid, to]) => (into.has(to) ? [[eid, into.get(to)!] as [string, string]] : []));
+    for (const [eid, to] of pending) found.set(eid, to);
+  }
+  const stored = await nodesById(runner, ns, L_ENTITY, sorted(found.values()));
+  return new Map([...found].filter(([, to]) => stored.has(to)));
+}
+
+/**
+ * Take the property values and fields only an erased source stated off the preferences that stay, every version
+ * included. Each goes back to what other evidence had last stated by then, a removal included.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param erased (readonly Props[]): the erased source's evidence rows.
+ * @param others (readonly Props[]): the other evidence rows of the targets it backs.
+ * @param staying (ReadonlySet<string>): the ids that stay, of any kind.
+ * @param write (boolean): store the changes, or only work out the references they leave.
+ * @return (Promise<Map<string, string | null>>): the about_entity each preference it changes is left with, by id.
+ */
+async function unstateFacts(
+  runner: Runner,
+  ns: string,
+  erased: readonly Props[],
+  others: readonly Props[],
+  staying: ReadonlySet<string>,
+  write: boolean,
+): Promise<Map<string, string | null>> {
+  const kindOf = (target: string): string => lower(target.split(":", 1)[0]!);
+  const statements = (rows: readonly Props[]): Map<string, Map<string, Statement[]>> => {
+    const out = new Map<string, Map<string, Statement[]>>();
+    for (const row of [...rows].sort((a, b) => comparePy(idOf(a), idOf(b)))) {
+      const target = row.target_id as string;
+      if (!staying.has(target) || !(kindOf(target) in FACT_FIELDS)) continue;
+      for (const [key, said] of Object.entries(evidenceValues(row).said ?? {})) {
+        const keys = out.get(target) ?? new Map<string, Statement[]>();
+        out.set(target, keys.set(key, [...(keys.get(key) ?? []), ...said]));
+      }
+    }
+    for (const keys of out.values()) for (const said of keys.values()) said.sort((a, b) => comparePy(a[1], b[1]));
+    return out;
+  };
+  const [gone, kept] = [statements(erased), statements(others)];
+  const refs = [...gone.keys()].flatMap((t) => {
+    const keys = kept.get(t);
+    return keys === undefined ? [] : REF_FIELDS.filter((k) => keys.has(k)).map((k) => [keys, k] as const);
+  });
+  const named = refs.flatMap(([keys, k]) => keys.get(k)!.flatMap(([ref]) => (ref === null ? [] : [ref as string])));
+  const nowAt = await mergedInto(runner, ns, named);
+  for (const [keys, k] of refs) {
+    const stored = keys.get(k)!.filter(([ref]) => ref === null || nowAt.has(ref as string));
+    keys.set(
+      k,
+      stored.map(([ref, at, via]) => [ref === null ? null : nowAt.get(ref as string)!, at, via]),
+    );
+  }
+  const left = (target: string, held: JsonObject, at: string): JsonObject => {
+    const out: Props = { ...held };
+    for (const [key, said] of gone.get(target)!) {
+      const value = held[key] ?? null;
+      if (!said.some(([v, when]) => deepEqual(v, value) && (v !== null || comparePy(when, at) <= 0))) continue;
+      const also = kept.get(target)?.get(key) ?? [];
+      if (also.some(([v]) => deepEqual(v, value))) continue;
+      out[key] = also.findLast(([, when]) => comparePy(when, at) <= 0)?.[0] ?? null;
+    }
+    return Object.fromEntries(Object.entries(out).filter(([, v]) => v !== null)) as JsonObject;
+  };
+
+  const about = new Map<string, string | null>();
+  const edges: EdgeWrite[] = [];
+  for (const pid of gone.keys()) {
+    const versions = await typedEdgeVersions(runner, ns, pid, isPreferenceType);
+    for (const { type, from_id, to_id, props } of versions.sort((a, b) => revisionOf(a) - revisionOf(b))) {
+      const properties = loadsStored<JsonObject>(props, "properties_json", {}, "object");
+      const held = factValues("preference", { ...props, properties });
+      const now = left(pid, held, props.created_at as string);
+      about.set(pid, (now.about_entity as string | undefined) ?? null);
+      if (deepEqual(now, held)) continue;
+      const given = Object.entries(now).filter(([k]) => k.startsWith("properties."));
+      const changed = {
+        strength: now.strength ?? null,
+        about_entity: about.get(pid)!,
+        properties_json: dumps(Object.fromEntries(given.map(([k, v]) => [k.slice("properties.".length), v]))),
+      };
+      edges.push([type, from_id, to_id, { ...props, ...changed }]);
+    }
+  }
+  if (write) for (const batch of batches(edges)) await runner.createEdges(ns, L_PROFILE, L_ENTITY, batch);
+  return about;
+}
+
+/**
  * Erase a stored source for good: retire it, delete the facts only it wrote and the merges that moved its
  * evidence, settle the max_count endpoints and what the LLM judge retired only after those deletes so a fact they
  * displaced comes back from its own start, take the values only it stated off the facts that stay, then delete its
@@ -9351,7 +9672,8 @@ export async function eraseSource(
   const stepped = await tracesTouchingRelations(runner, ns, kinds.get("relation")!);
   const decisions = dedupList([...kinds.get("decision")!, ...[...stepped.keys()].sort(comparePy)]);
   const gone = new Set([...kinds.get("relation")!, ...kinds.get("preference")!, ...decisions]);
-  const held = await entitiesHeld(runner, ns, kinds.get("entity")!, gone);
+  const refs = await unstateFacts(runner, ns, rows, others, shared, false);
+  const held = await entitiesHeld(runner, ns, kinds.get("entity")!, gone, refs);
   const entities = kinds.get("entity")!.filter((eid) => !held.has(eid));
   const merges = dedupList(
     rows.flatMap((row) => evidenceVia(row).flatMap((entry) => entry.split(" ").filter(Boolean))),
@@ -9379,9 +9701,10 @@ export async function eraseSource(
     if (start === undefined || hand.has(row.target_id as string)) return [];
     return [[idOf(row), { ...row, sourced_from: toIso(start)! }]];
   });
+  const recorded = new Map(others.filter(isHand).map((row) => [row.target_id as string, row]));
   for (const tid of [...hand].sort(comparePy)) {
-    const row = encodeEvidenceProps({ ns, id: handId(tid), target_id: tid, evidence: HAND });
-    told.push([handId(tid), { ...row, created_at: toIso(starts.get(tid)!)! }]);
+    const row = recorded.get(tid) ?? encodeEvidenceProps({ ns, id: handId(tid), target_id: tid, evidence: HAND });
+    told.push([idOf(row), { ...row, created_at: toIso(starts.get(tid)!)! }]);
   }
   for (const eid of [...held].sort(comparePy)) {
     const id = handId(eid, KEPT);
@@ -9424,6 +9747,7 @@ export async function eraseSource(
     }
   }
   counts.deleted_decisions += await deleteTracesQuietly(runner, ns, new Map(decisions.map((tid) => [tid, new Set()])));
+  await unstateFacts(runner, ns, rows, others, shared, true);
   deleted.push(await deleteEntities(runner, ns, entities, caps));
   for (const result of deleted) {
     for (const key of Object.keys(NO_DELETES).filter((k) => k !== "warnings") as DeleteCount[]) {
@@ -11102,7 +11426,9 @@ export async function createPreference(
     const given = preferenceIdentity({ ...prior, subject_entity, stance, key, value_entity });
     requireSamePreference(pid, preferenceIdentity(prior), given);
     props.revision = prior.revision + 1;
-    await recordEvidence(runner, ns, [pid], [], fromIso(props.created_at as string)!);
+    const said = factValues("preference", { ...props, properties: args.properties });
+    const at = fromIso(props.created_at as string)!;
+    await recordEvidence(runner, ns, [pid], [], at, new Map([[pid, saying(said, at, true)]]));
   }
   const ends = { value_entity: args.value_entity, profile_id: profileId, stance: args.stance };
   const written = await writePreferenceVersion(runner, ns, ends, props, false);
@@ -11213,6 +11539,13 @@ export async function updatePreference(
     });
   }
   const written = await writePreferenceVersion(runner, ns, current, props, current.is_current);
+  const removed = Object.fromEntries((args.remove_properties ?? []).map((k) => [k, null]));
+  const values = factValues("preference", {
+    strength: args.strength,
+    properties: { ...args.properties, ...removed },
+  });
+  for (const key of FACT_FIELDS.preference) if (cleared.has(key)) values[key] = null;
+  await editHandFact(runner, ns, pid, values, props.created_at as string);
   return shown ?? written;
 }
 

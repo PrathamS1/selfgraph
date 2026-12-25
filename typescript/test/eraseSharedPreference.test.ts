@@ -1,0 +1,107 @@
+import { expect, it } from "vitest";
+import { preferenceId, type SelfGraph } from "../src/index.js";
+import { forEachStore, freshGraphs } from "./helpers.js";
+
+type Values = [number | null, string | null, string | null];
+
+const NOTHING: Values = [null, null, null];
+const MINE: Values = [0.2, "tool:pg", "mine"];
+const THEIRS: Values = [1, "tool:kv", "SECRET"];
+const NAMED: Record<string, Values> = { nothing: NOTHING, mine: MINE, theirs: THEIRS };
+
+interface Given {
+  strength?: number | null;
+  about_entity?: string | null;
+  properties?: Record<string, string | null>;
+}
+
+const stating = (values: Given) => {
+  const named = ["tool:redis", ...(values.about_entity ? [values.about_entity] : [])].map((id) => id.split(":"));
+  return {
+    entities: [{ type: "Person", name: "Ann" }, ...named.map(([type, name]) => ({ type: type!, name: name! }))],
+    preferences: [{ subject_entity: "person:ann", key: "db", value_entity: "tool:redis", ...values }],
+  };
+};
+
+/** Run one step: who writes (a source id, hand, or edit for an update by hand) and what. */
+async function write(g: SelfGraph, step: string): Promise<void> {
+  const [who, what] = step.split(" ") as [string, string];
+  const [strength, about_entity, note] = NAMED[what] ?? NOTHING;
+  let values: Given = { strength: Number(what) };
+  if (what in NAMED) values = { strength, about_entity, properties: note ? { note } : {} };
+  if (what.startsWith("note:")) values = { properties: { note: what.slice("note:".length) || null } };
+  if (who !== "edit") {
+    await g.insert.facts(stating(values), who === "hand" ? {} : { source_id: who });
+    return;
+  }
+  const clearing = { clear: ["strength", "about_entity"], remove_properties: ["note"] };
+  await g.preferences.update(
+    (await g.preferences.list()).items[0]!.id,
+    what === "clear" ? clearing : (values as object),
+  );
+}
+
+await forEachStore("erase of a shared preference (#1976)", (store) => {
+  const open = freshGraphs(store, "sharedpref");
+
+  it.each<[string, Values]>([
+    ["a nothing, b theirs", NOTHING],
+    ["b theirs, a nothing", NOTHING],
+    ["a mine, b theirs", MINE],
+    ["b theirs, a mine", MINE],
+    ["hand mine, b theirs", MINE],
+    ["b theirs, hand mine", MINE],
+    ["a theirs, b theirs", THEIRS],
+    ["a mine, b 0.5, b theirs", MINE],
+    ["hand mine, edit 0.4, b theirs", [0.4, "tool:pg", "mine"]],
+    ["hand 0.2, a 0.6, edit 0.8, b theirs", [0.8, null, null]],
+    ["a 0.1, c 0.2, a 0.1, b theirs", [0.1, null, null]],
+    ["a nothing, b note:SECRET-0, b theirs", NOTHING],
+    ["hand mine, edit clear, b theirs", NOTHING],
+    ["a mine, edit 0.4, b theirs", MINE],
+    ["a note:mine, b note:", [null, null, "mine"]],
+    ["a note:mine, c note:, b theirs", NOTHING],
+    ["hand note:mine, edit note:, b theirs", NOTHING],
+  ])("%s", async (steps, expected) => {
+    const g = open();
+    for (const step of steps.split(", ")) await write(g, step);
+    const plan = await g.sources.erase("b", { dry_run: true });
+    const done = await g.sources.erase("b");
+    const p = (await g.preferences.list()).items[0]!;
+    expect([p.strength, p.about_entity, p.properties.note ?? null]).toEqual(expected);
+    expect(plan.erased).toEqual(done.erased);
+    const kept = (await g.entities.list()).items.map((e) => e.id).includes("tool:kv");
+    expect(kept).toBe(expected === THEIRS);
+    const history = JSON.stringify(await g.preferences.versions(p.id));
+    if (expected !== THEIRS) expect(history).not.toContain("SECRET");
+  });
+
+  it.each([
+    ["tool:kv", null, null],
+    ["undo tool:kv", null, null],
+    ["undo tool:kv", "tool:store", "tool:store"],
+    ["tool:pg", "tool:pg", "tool:store"],
+    ["rename Tool", "tool:pg", "system:pg"],
+    ["rename Org", "org:pg", "system:pg"],
+  ])("gives back the entity named through %s, from %s", async (move, named, expected) => {
+    for (const retired of [false, true]) {
+      const g = open();
+      for (const name of ["Store", "Pg"]) await g.entities.create(name, "Tool");
+      await g.insert.facts(stating({ about_entity: named }), { source_id: "a" });
+      await g.insert.facts(stating({ about_entity: "tool:kv" }), { source_id: "b" });
+      if (retired) await g.preferences.create("person:ann", "db", "tool:redis", { stance: "disinterest" });
+      const [, type] = move.split("rename ");
+      if (type) await g.maintenance.renameType(type, "System", { dry_run: false });
+      else {
+        const [merge] = (await g.entities.merge("tool:store", move.replace("undo ", ""))).merges;
+        if (move.startsWith("undo ")) await g.entities.unmerge(merge!.id);
+      }
+      await g.sources.erase("b");
+      const value = type === "Tool" ? "system:redis" : "tool:redis";
+      const versions = await g.preferences.versions(preferenceId("person:ann", "preference", "db", value));
+      const history = versions.map((v) => v.about_entity);
+      expect(history[0], `retired ${retired}`).toBe(expected);
+      expect(history, `retired ${retired}`).not.toContain(type === "Tool" ? "system:kv" : "tool:kv");
+    }
+  });
+});

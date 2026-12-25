@@ -2589,6 +2589,9 @@ async def merge_entities(
         for tid, d, old in zip(dids, [] if dry_run else rewritten.decisions, traces, strict=not dry_run)
     ]
     await _move_evidence(runner, ns, moved)
+    stated = [*moved.values(), *(rw.id for rw, _ in stances_retired)]
+    if not dry_run:
+        await _ops.rename_stated_refs(runner, ns, stated, {absorbed_id: survivor_id}, records[0].id)
     for tid in sorted(() if dry_run else tids):
         if moved.get(tid) != tid:
             await _ops._delete_moved_trace(runner, ns, tid, touching.get(tid, ()))
@@ -4385,6 +4388,9 @@ async def unmerge(
 
     left = [(rw, to) for rw, to in moved if rw.kind != "relation" and not rw.existed]
     await _move_evidence(runner, ns, {rw.id: to.id for rw, to in left if (rw.kind, rw.id) not in handed})
+    stated = {rw.id for rw in rec.rewrites if rw.kind == "preference"} | {to.id for _, to in moved}
+    stated.update(str(part.rw.original["id"]) for part in stances)
+    await _ops.rename_stated_refs(runner, ns, stated, {rec.survivor_id: absorbed_id}, rec.id, True)
     for tid, found in left_behind:
         await _ops._delete_moved_trace(runner, ns, tid, found)
     gone = [e for e in gone if e is not None]
