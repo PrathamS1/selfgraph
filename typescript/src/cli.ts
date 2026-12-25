@@ -2970,6 +2970,7 @@ export function buildParser(): Command<[], GlobalOptions> {
         .choices(RERANK_TIERS)
         .argParser(choiceArg("--rerank", RERANK_TIERS)),
     )
+    .option("--diversity <n>", "move repeated records down, 0 to 1", floatArg("--diversity"), 0)
     .option("--depth <n>", "traversal hops", intArg("--depth"), RETRIEVE_DEFAULTS.depth)
     .option("--k <n>", "seed count", intArg("--k"), RETRIEVE_DEFAULTS.k)
     .option("--max-nodes <n>", "entity cap", intArg("--max-nodes"), RETRIEVE_DEFAULTS.max_nodes)
@@ -3003,6 +3004,7 @@ export function buildParser(): Command<[], GlobalOptions> {
           skip_hubs: o.skipHubs === true,
           numbered: o.numbered === true,
           rerank: o.rerank,
+          diversity: o.diversity,
           context_format: o.contextFormat as ContextFormat,
         });
         if (result.reason != null) note(cmd, `retrieve found no context: ${result.reason}`);
