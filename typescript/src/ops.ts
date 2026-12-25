@@ -8342,6 +8342,27 @@ async function supersedeSource(
 }
 
 /**
+ * Count the live sources of entities and relations from their stored evidence, and store what changed.
+ *
+ * A retired relation keeps the count it was retired with.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param targets (readonly string[]): the entity and relation ids.
+ * @return (Promise<Map<string, number>>): the live source count of each id.
+ */
+export async function recountSources(
+  runner: Runner,
+  ns: string,
+  targets: readonly string[],
+): Promise<Map<string, number>> {
+  const live = await liveSources(runner, ns, await nodesWhere(runner, ns, L_EVIDENCE, "target_id", targets));
+  const counts = new Map(targets.map((target) => [target, live.get(target)?.size ?? 0]));
+  await writeSourceCounts(runner, ns, counts);
+  return counts;
+}
+
+/**
  * Delete a relation, all of its versions, and any decision trace that uses it as a step.
  *
  * @param runner (Runner): the graph runner.

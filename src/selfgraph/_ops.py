@@ -942,6 +942,22 @@ async def _write_source_counts(runner: GraphPrimitives, ns: str, counts: Mapping
         await runner.create_edges(ns, L_ENTITY, L_ENTITY, changed)
 
 
+async def recount_sources(runner: GraphPrimitives, ns: str, targets: list[str]) -> dict[str, int]:
+    """Count the live sources of entities and relations from their stored evidence, and store what changed.
+
+    A retired relation keeps the count it was retired with.
+
+    @param runner (GraphPrimitives): graph runner.
+    @param ns (str): namespace.
+    @param targets (list[str]): the entity and relation ids.
+    @return (dict[str, int]): the live source count of each id.
+    """
+    live = await _live_sources(runner, ns, await _nodes_where(runner, ns, L_EVIDENCE, "target_id", targets))
+    counts = {target: len(live.get(target, ())) for target in targets}
+    await _write_source_counts(runner, ns, counts)
+    return counts
+
+
 DIRECT = ""
 
 
