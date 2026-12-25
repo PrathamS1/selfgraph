@@ -1318,7 +1318,12 @@ async def migrate_attributes(
     if not apply:
         return result
     if result.conflicts:
-        raise ConflictError("Entity", result.conflicts[0])
+        taken = result.conflicts[0]
+        raise ConflictError(
+            "Entity",
+            taken,
+            f"cannot rename property {from_key!r} to {to_key!r}: entity {taken!r} already has {to_key!r}",
+        )
     await _ops._precheck_nodes(runner, ns, L_ENTITY, [(eid, encoded) for eid, _, _, encoded, _ in planned])
     if action == "rename" and from_key is not None and to_key is not None:
         await _ops.rename_stated(runner, ns, [eid for eid, *_ in planned], from_key, to_key)
