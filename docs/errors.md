@@ -161,6 +161,17 @@ A pre-release of 0.11.3 or later passes, and so does a version string that the
 check cannot read.
 `LadybugStore` does the same for a ladybug package older than 0.23.1.
 
+#### `unbound_variable`
+
+The query plan uses a variable that its `nodes` and `relations` do not declare.
+Declare it there, or use one of the variables the message lists.
+
+#### `unsupported_plan`
+
+A query plan reads one node, or one relation between two different nodes, and
+only the fields the message lists. Reshape the plan, or use `neighbors`,
+`find_path`, or `retrieve` for a longer path.
+
 #### `read_only_query`
 
 `run_cypher` runs a single read. Write through the typed tools instead. Do not
@@ -633,6 +644,12 @@ A required property is absent or null. Add the property to the facts.
 A property value does not match its declared type. Write the value as the
 declared type.
 
+#### `property_rule_violation`
+
+A property value breaks a rule its schema declares: `enum`, `minimum`,
+`maximum`, or `pattern`. Write a value the message allows, or ask the user to
+change the rule.
+
 #### `cardinality_violation`
 
 An entity has fewer relations of a type in this insert than the schema's
@@ -896,7 +913,8 @@ is stored in the text's own wording, with the chunk that holds it and its start
 and end offsets in the text, whatever offsets were given. When the quote occurs
 more than once, the occurrence that starts nearest the given `start_offset` is
 kept; with only an `end_offset`, the one that ends nearest it; with neither, the
-first. A quote that is not found is dropped with its chunk and offsets, and the
+first. The evidence's `alignment` is `exact`, or `normalized` when case or whitespace
+differed. A quote that is not found is dropped with its chunk and offsets, and the
 warning gives the quote and the source id.
 
 ## Warnings and logging

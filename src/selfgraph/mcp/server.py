@@ -42,6 +42,7 @@ from ..llm.base import summarize_error
 from ..models import ContextEvidence, Stance, Status, check_options, did_you_mean, suggest_key, validation_error
 from ..resolution import ResolverMode
 from ..resources._common import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT
+from ..resources.maintenance import check_prune
 from ..retrieval import MAX_DEPTH, MAX_TERM_CHARS, MAX_TERMS
 from ..runtime import (
     DECISION_CLEARABLE,
@@ -618,7 +619,7 @@ async def check_answerable(
 
 
 _INSERT_RECORDS = ("entities", "relations", "preferences", "decisions", "merges")
-_INSERT_LISTS = (*_INSERT_RECORDS, "warnings")
+_INSERT_LISTS = (*_INSERT_RECORDS, "held", "warnings")
 _SOURCE_DIFF_LISTS = ("kept", "added", "retired")
 
 
@@ -660,13 +661,14 @@ def bounded_insert(data: dict[str, Any], full_result: bool = False) -> dict[str,
     @param data (dict[str, Any]): the insert result as JSON.
     @param full_result (bool): return the result as is.
     @return (dict[str, Any]): the result with the first DEFAULT_PAGE_LIMIT ids of each record list, the first
-        warnings (one per code), counts of each full list, and truncated true when a list was cut.
+        held facts, the first warnings (one per code), counts of each full list, and truncated true when a list was cut.
     """
     if full_result:
         return data
     counts: dict[str, Any] = {key: len(data[key]) for key in _INSERT_LISTS}
     for key in _INSERT_RECORDS:
         data[key] = [record["id"] for record in data[key][:DEFAULT_PAGE_LIMIT]]
+    data["held"] = data["held"][:DEFAULT_PAGE_LIMIT]
     data["warnings"] = _first_warnings(data["warnings"])
     truncated = any(len(data[key]) < counts[key] for key in _INSERT_LISTS)
     if data["source_diff"] is not None:
@@ -799,8 +801,8 @@ async def insert_text(
     text: only what older versions stated is retired. chunking markdown splits the stored text on headings and keeps
     each chunk's section, which retrieve shows above its passages.
     The reply lists the ids of the first 50 entities, relations, preferences, decisions, and merges, the first 50
-    warnings with at least one of each code, and the first 50 of source_diff's kept, added, and retired, counts every
-    list in counts, and sets truncated when a list was cut; full_result returns every full record.
+    held facts, the first 50 warnings with at least one of each code, and the first 50 of source_diff's kept, added, and
+    retired, counts every list in counts, and sets truncated when a list was cut; full_result returns every full record.
     """
     await _check_write_policy(facts, schema, schema_mode, contradiction, replace_source)
     g = await _graph_handle()
@@ -860,8 +862,8 @@ async def insert_facts(
     placeholder_created warning; inserting an entity with that id later fills it in. Evidence without a source_id
     cites source_id. To keep the source text for passages and citations, pass it with these facts to insert_text.
     The reply lists the ids of the first 50 entities, relations, preferences, decisions, and merges, the first 50
-    warnings with at least one of each code, and the first 50 of source_diff's kept, added, and retired, counts every
-    list in counts, and sets truncated when a list was cut; full_result returns every full record.
+    held facts, the first 50 warnings with at least one of each code, and the first 50 of source_diff's kept, added, and
+    retired, counts every list in counts, and sets truncated when a list was cut; full_result returns every full record.
     """
     await _check_write_policy(facts, schema, schema_mode, contradiction)
     at = parse_time(event_time, "event_time")
@@ -959,6 +961,7 @@ async def code_impact(
     known_at: str | None = None,
     changes: str | dict[str, list[list[int]]] | None = None,
     at_commit: str | None = None,
+    tests: bool = False,
 ) -> dict[str, Any]:
     """Follow CALLS, CONSTRUCTS, and REFERENCES from a code entity, such as a function id from index_code,
     transitively and beyond the 4 hops of neighbors: direction in (default) lists what reaches it, for the impact of
@@ -969,7 +972,8 @@ async def code_impact(
     as in retrieve. Instead of entity_id, changes takes unified diff text, such as git diff prints, or each path's
     changed [start, end] line ranges: changed lists the innermost declarations they touch, or the file when none
     does, reached what reaches any of them, deleted the ids of the declarations the diff removed, and notices each
-    unknown path or range in no declaration. at_commit reads the graph as indexed at a git commit, as in retrieve."""
+    unknown path or range in no declaration. at_commit reads the graph as indexed at a git commit, as in retrieve.
+    tests lists in reached only what is in test code, to find the tests to run."""
     if (entity_id is None) == (changes is None):
         raise ValidationError("code_impact takes entity_id or changes, exactly one of them", field="changes")
     g = await _graph_handle()
@@ -981,6 +985,7 @@ async def code_impact(
         "as_of": as_of,
         "known_at": known_at,
         "at_commit": at_commit,
+        "tests": tests,
     }
     if entity_id is not None:
         return to_jsonable(await g.code.impact(entity_id, **options))
@@ -2274,7 +2279,9 @@ def _schedule(settings: GraphSettings, every: str | None, prune: str | None) -> 
             code="invalid_setting",
             field="maintenance_prune",
         )
-    return seconds, scheduled_prune(options)
+    planned = scheduled_prune(options)
+    check_prune(**planned)
+    return seconds, planned
 
 
 async def _maintain(every: float, prune: dict[str, Any]) -> None:
@@ -2513,6 +2520,13 @@ def _http_options(host: str, port: int | str, token: str | None) -> tuple[str, i
         raise ValidationError(
             "the token has leading or trailing whitespace or a control character, which no HTTP client can send; "
             "remove it, such as a \\r left by a file saved with Windows line endings",
+            code="invalid_setting",
+            field="token",
+        )
+    if token is not None and not token.isascii():
+        raise ValidationError(
+            "the token has a character outside ASCII, which HTTP clients refuse or encode differently; "
+            "pass a random one, such as the output of openssl rand -hex 32",
             code="invalid_setting",
             field="token",
         )

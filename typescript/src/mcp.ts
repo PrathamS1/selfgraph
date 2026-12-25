@@ -38,7 +38,7 @@ import { DECISION_CLEARABLE, PREFERENCE_CLEARABLE, requireChanges, similarNamesp
 import { toJsonable } from "./output.js";
 import { RESOLVER_MODES } from "./resolution.js";
 import { DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT } from "./resources/common.js";
-import { PRUNE_KEYS, type PruneOptions } from "./resources/maintenance.js";
+import { checkPrune, PRUNE_KEYS, type PruneOptions } from "./resources/maintenance.js";
 import {
   DIRECTIONS,
   IMPACT_DEFAULTS,
@@ -281,7 +281,7 @@ const SCHEMA_ARGS =
   " supersede or llm above the server's, and schema cannot set a max_count while the mode in effect retires relations.";
 const INSERT_REPLY =
   " The reply lists the ids of the first 50 entities, relations, preferences, decisions, and merges, the first 50" +
-  " warnings with at least one of each code, and the first 50 of source_diff's kept, added, and retired, counts every" +
+  " held facts, the first 50 warnings with at least one of each code, and the first 50 of source_diff's kept, added, and retired, counts every" +
   " list in counts, and sets truncated when a list was cut; full_result returns every full record.";
 /**
  * Refuse write arguments that would loosen the server's policy under its tool profile.
@@ -379,15 +379,16 @@ function cutDiff(diff: Record<string, string[]>): Record<string, number> {
  * @param data (Record<string, unknown>): the insert result as JSON.
  * @param fullResult (boolean): return the result as is.
  * @return (Record<string, unknown>): the result with the first DEFAULT_PAGE_LIMIT ids of each record list, the first
- *   warnings (one per code), counts of each full list, and truncated true when a list was cut.
+ *   held facts, the first warnings (one per code), counts of each full list, and truncated true when a list was cut.
  */
 export function boundedInsert(data: Record<string, unknown>, fullResult = false): Record<string, unknown> {
   if (fullResult) return data;
   const counts: Record<string, unknown> = {};
   let truncated = false;
-  for (const key of [...INSERT_RECORDS, "warnings"] as const) {
+  for (const key of [...INSERT_RECORDS, "held", "warnings"] as const) {
     const list = data[key] as JsonList;
-    const kept = key === "warnings" ? firstWarnings(list) : list.slice(0, DEFAULT_PAGE_LIMIT).map((r) => r.id);
+    const page = list.slice(0, DEFAULT_PAGE_LIMIT);
+    const kept = key === "warnings" ? firstWarnings(list) : key === "held" ? page : page.map((r) => r.id);
     counts[key] = list.length;
     truncated ||= kept.length < list.length;
     data[key] = kept;
@@ -829,7 +830,8 @@ export const TOOLS: Tool[] = [
       "as in retrieve. Instead of entity_id, changes takes unified diff text, such as git diff prints, or each path's " +
       "changed [start, end] line ranges: changed lists the innermost declarations they touch, or the file when none " +
       "does, reached what reaches any of them, deleted the ids of the declarations the diff removed, and notices each " +
-      "unknown path or range in no declaration. at_commit reads the graph as indexed at a git commit, as in retrieve.",
+      "unknown path or range in no declaration. at_commit reads the graph as indexed at a git commit, as in retrieve. " +
+      "tests lists in reached only what is in test code, to find the tests to run.",
     input: {
       entity_id: optStr,
       direction: z.enum(["in", "out"]).default(IMPACT_DEFAULTS.direction),
@@ -840,6 +842,7 @@ export const TOOLS: Tool[] = [
       known_at: optStr,
       changes: z.union([z.string(), z.record(z.string(), z.array(z.array(safeInt())))]).nullish(),
       at_commit: optStr,
+      tests: z.boolean().default(false),
     },
     run: (g, a) => {
       if ((a.entity_id == null) === (a.changes == null)) {
@@ -853,6 +856,7 @@ export const TOOLS: Tool[] = [
         as_of: a.as_of,
         known_at: a.known_at,
         at_commit: a.at_commit,
+        tests: a.tests,
       };
       return a.entity_id == null ? g.code.changeImpact(a.changes!, options) : g.code.impact(a.entity_id, options);
     },
@@ -2236,7 +2240,9 @@ export function maintenanceSchedule(checked: GraphSettings, options: Maintenance
         field: "maintenance_prune",
       },
     );
-  return { seconds, prune: scheduledPrune(prune as PruneOptions) };
+  const planned = scheduledPrune(prune as PruneOptions);
+  checkPrune(planned);
+  return { seconds, prune: planned };
 }
 
 /**
@@ -2396,6 +2402,13 @@ export function httpOptions(options: HttpOptions): { host: string; port: number;
     throw new ValidationError(
       "the token has leading or trailing whitespace or a control character, which no HTTP client can send; " +
         "remove it, such as a \\r left by a file saved with Windows line endings",
+      { code: "invalid_setting", field: "token" },
+    );
+  }
+  if (token !== null && /[^ -~]/.test(token)) {
+    throw new ValidationError(
+      "the token has a character outside ASCII, which HTTP clients refuse or encode differently; " +
+        "pass a random one, such as the output of openssl rand -hex 32",
       { code: "invalid_setting", field: "token" },
     );
   }

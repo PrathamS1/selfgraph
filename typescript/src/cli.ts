@@ -26,7 +26,7 @@ import { Command as CommanderCommand, CommanderError, Option as CommanderOption 
 import { CHUNKINGS, type Chunking } from "./chunking.js";
 import { checkCitations } from "./citations.js";
 import { SelfGraph } from "./client.js";
-import { gitDiff } from "./code/changes.js";
+import { gitDiff, staleFiles } from "./code/changes.js";
 import { checkRoots, ignoreRules, outerRules, SKIPPED_RULES } from "./code/files.js";
 import { ignored, parseRules, type Rule } from "./code/ignore.js";
 import { inside, remoteName } from "./code/remote.js";
@@ -3320,9 +3320,13 @@ export function buildParser(): Command<[], GlobalOptions> {
     .description(
       "follow CALLS, CONSTRUCTS, and REFERENCES, into constructors, from a code entity transitively, nearest first",
     )
-    .option("--diff <RANGE>", "start from the declarations that git diff RANGE changes")
+    .option(
+      "--diff [RANGE]",
+      "start from the declarations git diff RANGE changes, such as main...HEAD (default HEAD: what is not committed yet; run code index first)",
+    )
     .option("--since <REF>", "start from the declarations changed since REF: --diff REF...HEAD")
     .option("--out", "follow what it reaches instead of what reaches it")
+    .option("--tests", "list only what is in test code")
     .option("--depth <n>", "most hops (default: until nothing new is reached)", intArg("--depth"))
     .option("--relation-type <type>", "follow this relation type instead (repeatable)", collect, [])
     .option("--type <type>", "deprecated alias of --relation-type", collect, [])
@@ -3345,10 +3349,11 @@ export function buildParser(): Command<[], GlobalOptions> {
           as_of: o.asOf,
           known_at: o.knownAt,
           at_commit: o.atCommit,
+          tests: o.tests === true,
         };
         if (id !== undefined) {
           const result = await g.code.impact(id, options);
-          if (options.types === null && result.start.type === "File" && !result.reached.length) {
+          if (options.types === null && !options.tests && result.start.type === "File" && !result.reached.length) {
             note(
               cmd,
               `${pyRepr(result.start.id)} is a file, and impact found no calls to follow from it; pass --relation-type IMPORTS, or the id of a declaration in it`,
@@ -3356,8 +3361,12 @@ export function buildParser(): Command<[], GlobalOptions> {
           }
           return result;
         }
-        const [revisions, field] = o.since === undefined ? [o.diff!, "diff"] : [`${o.since}...HEAD`, "since"];
-        return g.code.changeImpact(gitDiff(revisions, field), options);
+        const range = o.diff === true ? "HEAD" : o.diff!;
+        const [revisions, field] = o.since === undefined ? [range, "diff"] : [`${o.since}...HEAD`, "since"];
+        const diff = gitDiff(revisions, field);
+        const result = await g.code.changeImpact(diff, options);
+        if (!revisions.includes("..")) result.notices.unshift(...(await staleFiles(g, diff)));
+        return result;
       }),
     );
 

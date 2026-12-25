@@ -43,6 +43,10 @@ export const HINTS = {
     "The cursor is malformed or does not match this listing. Restart the listing without a cursor, then pass its returned `next_cursor` unchanged with the same filters.",
   invalid_resolver_decision:
     "A custom entity resolver returned a bad decision. Return a `ResolutionDecision` whose target is one of the offered entities, with a confidence and a reason.",
+  unbound_variable:
+    "The query plan uses a variable that its `nodes` and `relations` do not declare. Declare it there, or use one of the variables the message lists.",
+  unsupported_plan:
+    "A query plan reads one node, or one relation between two different nodes, and only the fields the message lists. Reshape the plan, or use `neighbors`, `find_path`, or `retrieve` for a longer path.",
   read_only_query:
     "`run_cypher` runs a single read. Write through the typed tools instead. Do not reword the query to get a write past the guard.",
   remote_code_disabled:
@@ -126,6 +130,8 @@ export const WARNING_HINTS: Readonly<Record<string, string>> = {
     "A relation endpoint is not one of the types the schema allows. Check the relation's direction and its endpoints.",
   missing_required_property: "A required property is absent or null. Add the property to the facts.",
   property_type_mismatch: "A property value does not match its declared type. Write the value as the declared type.",
+  property_rule_violation:
+    "A property value breaks a rule its schema declares: `enum`, `minimum`, `maximum`, or `pattern`. Write a value the message allows, or ask the user to change the rule.",
   cardinality_violation:
     "An entity has fewer relations of a type in this insert than the schema's `min_count`. Add the missing relations, or check the schema with the user.",
   contradiction:

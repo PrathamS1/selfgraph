@@ -27,6 +27,7 @@ from ..models import (
     CodeSkip,
     CodeTotals,
     Extraction,
+    HeldFact,
     ImpactResult,
     InsertWarning,
     SourceDiff,
@@ -54,7 +55,7 @@ from ._facts import assign_ids, file_facts
 from ._files import check_limits, check_roots, walk
 from ._git import COMMIT_SOURCE, user_config, work_tree_commit
 from ._ignore import ignored, parse_rules
-from ._languages import CONSTRUCTION, LANGUAGES, language_for
+from ._languages import CONSTRUCTION, LANGUAGES, in_tests, language_for
 from ._model import FileModel, ProjectModel, ResolvedEdge, SourceFile
 from ._parse import available, parse_file
 from ._remote import prepared_roots
@@ -523,8 +524,9 @@ class Code:
         extraction = Extraction.model_validate(facts)
         extracted = None if same and not replace else await self._c.insert._llm_facts(text, source_id)
         notes: list[InsertWarning] = []
+        held: list[HeldFact] = []
         if extracted is not None:
-            more, notes = extracted
+            more, notes, held = extracted
             if self._c._redact is not None:
                 more, found, hidden = self._c._redact.mask_quotes(more)
                 secrets, private = secrets + found, private + hidden
@@ -541,6 +543,7 @@ class Code:
             extraction=None if extracted is None else "llm",
             replace_source=replace,
             restated=replace,
+            held_facts=held,
         )
         warnings.extend(result.warnings)
         return SyncedSource(
@@ -563,6 +566,7 @@ class Code:
         as_of: date | str | None = None,
         known_at: date | str | None = None,
         at_commit: str | None = None,
+        tests: bool = False,
         **options: Unpack[_NoOptions],
     ) -> ImpactResult:
         """Follow calls from a code entity transitively: what reaches it, or what it reaches, nearest first.
@@ -576,14 +580,18 @@ class Code:
         @param known_at (date | str | None): walk only what the graph held at this time; alone, it also sets as_of.
         @param at_commit (str | None): walk the graph as of this git commit: known_at becomes the end of the last index
             run with a clean work tree at it, or at its nearest indexed ancestor.
+        @param tests (bool): list only the entities reached that are in test code, by file path or Rust test module, and
+            count only them toward limit.
         @return (ImpactResult): the start, each entity reached with its distance and the relation that first reached
             it, and whether limit cut the list; raises NotFoundError when the entity does not exist.
         """
         check_options(
-            "code.impact", options, ["direction", "types", "max_depth", "limit", "as_of", "known_at", "at_commit"]
+            "code.impact",
+            options,
+            ["direction", "types", "max_depth", "limit", "as_of", "known_at", "at_commit", "tests"],
         )
         entity_id = canonical_entity_id(entity_id)
-        follow = await self._follow(direction, types, max_depth, limit)
+        follow = await self._follow(direction, types, max_depth, limit, tests)
         at = await self._c._read_at(as_of, known_at, at_commit=at_commit)
         return await _impact(
             self._c,
@@ -594,6 +602,7 @@ class Code:
             limit=limit,
             as_of=at,
             bridge=CONSTRUCTION if "CONSTRUCTS" in follow else None,
+            keep=in_tests if tests else None,
         )
 
     @counted("code.change_impact")
@@ -608,6 +617,7 @@ class Code:
         as_of: date | str | None = None,
         known_at: date | str | None = None,
         at_commit: str | None = None,
+        tests: bool = False,
         **options: Unpack[_NoOptions],
     ) -> ChangeImpactResult:
         """Find the declarations some changed lines fall in, and follow calls from all of them as impact does.
@@ -621,6 +631,8 @@ class Code:
         @param as_of (date | str | None): read the graph at this time, or None for now.
         @param known_at (date | str | None): read only what the graph held at this time; alone, it also sets as_of.
         @param at_commit (str | None): read the graph as of this git commit, as impact does.
+        @param tests (bool): list only the entities reached that are in test code, by file path or Rust test module, and
+            count only them toward limit.
         @return (ChangeImpactResult): the innermost declarations each range overlaps, or the file when none does,
             each entity reached from them, the ids of the declarations the diff deleted, a notice per unknown path or
             range in no declaration, and whether limit cut the list.
@@ -628,10 +640,10 @@ class Code:
         check_options(
             "code.change_impact",
             options,
-            ["direction", "types", "max_depth", "limit", "as_of", "known_at", "at_commit"],
+            ["direction", "types", "max_depth", "limit", "as_of", "known_at", "at_commit", "tests"],
         )
         parsed = read_changes(changes)
-        follow = await self._follow(direction, types, max_depth, limit)
+        follow = await self._follow(direction, types, max_depth, limit, tests)
         at = await self._c._read_at(as_of, known_at, at_commit=at_commit)
         return await _change_impact(
             self._c,
@@ -642,10 +654,11 @@ class Code:
             limit=limit,
             as_of=at,
             bridge=CONSTRUCTION if "CONSTRUCTS" in follow else None,
+            keep=in_tests if tests else None,
         )
 
     async def _follow(
-        self, direction: str, types: list[str] | None, max_depth: int | None, limit: int
+        self, direction: str, types: list[str] | None, max_depth: int | None, limit: int, tests: bool
     ) -> frozenset[str]:
         """Check the options of an impact walk and resolve the relation types it follows.
 
@@ -653,6 +666,7 @@ class Code:
         @param types (list[str] | None): the relation types to follow, or None for CALLS, CONSTRUCTS, and REFERENCES.
         @param max_depth (int | None): the most hops, or None.
         @param limit (int): the most entities to return.
+        @param tests (bool): whether to list only test code.
         @return (frozenset[str]): the relation types to follow; raises ValidationError for a bad option.
         """
         if direction not in ("in", "out"):
@@ -666,6 +680,7 @@ class Code:
         _ops._require_int("limit", limit)
         if limit < 1:
             raise ValidationError(f"limit must be >= 1, got {limit}", field="limit")
+        _ops._require_bool("tests", tests)
         return frozenset(follow or ())
 
     async def _indexed(self) -> dict[str, str]:

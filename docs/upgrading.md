@@ -144,6 +144,14 @@ real path. Symlinks to a folder are not affected.
   `level="max"` or `rerank="embeddings"`, not at the default level ([tiers](tiers.md#rules)).
 - The Ossie export renames two keys. Before: `doc["ontology"][0]["concept"]`. After:
   `doc["concepts"][0]["name"]`. Export again to replace saved documents.
+- A certification in `insert_facts` whose `until` is in the future or before its `at` fails
+  with `invalid_argument`. Before: the relation was stored as not certified. After: fix or
+  drop that `until` first, also in an old export.
+- TypeScript store constructors refuse unknown options. Before:
+  `new SQLiteStore(path, { readonly: true })` opened a writable store. After: it throws
+  `unknown_key`, so write `read_only: true`.
+- An MCP token must be ASCII. Before: the server started with a token such as `töken`.
+  After: it stops with `invalid_setting`, so make one with `openssl rand -hex 32`.
 - With a schema that gives `Manager` the parent `Person`, a type filter now includes
   subtypes. Before: `entities.list(type="Person")` left managers out. After: it returns
   them too, so check `entity.type == "Person"` where you want only that type.
@@ -164,3 +172,12 @@ An entity stored by 0.3.0 keeps its old id. Inserts with the default resolver
 match it by name and keep using it. `entities.create` and `resolver="exact"` go
 by id, so they add a second entity under the new one. Find such pairs with
 `maintenance.duplicate_entities` and fold them with `entities.merge`.
+
+Ids also drop U+034F, U+115F, U+1160, U+17B4, U+17B5, U+3164, and U+FFA0. Before:
+`entity_id("Person", "Alice\u3164")` was `person:alice\u1160`. After: it is
+`person:alice`. Fold an entity stored under the old id into the new one with
+`entities.merge`.
+
+Stored names no longer keep invisible characters such as U+200B. An entity stored
+with one keeps it, and `entities.list(name=...)` does not find it, until an insert
+or `entities.update` reaches it and stores the cleaned name.

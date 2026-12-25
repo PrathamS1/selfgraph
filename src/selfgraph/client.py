@@ -27,9 +27,10 @@ from ._embedding_cache import EmbeddingCache
 from ._execution import _WRITE_WARNINGS, _WRITING, _store_call
 from ._export import facts_document, obsidian_vault
 from ._maintenance import index_lint, inspect, namespace_lint, scan_entities, scan_relations
+from ._plan import resolve_plan
 from ._redact import Redact, redactor
 from ._serde import L_ENTITY, L_EVIDENCE, L_SOURCE_VERSION, L_TRACE, aware, decode_evidence, now
-from ._snapshot import check_snapshot, drop_rows, restore_rows, snapshot_rows
+from ._snapshot import check_snapshot, drop_rows, restore_rows, snapshot_rows, snapshot_schema
 from ._telemetry import UsageReporter, counted, telemetry_enabled
 from ._telemetry import telemetry_url as check_telemetry_url
 from ._tracing import neighbors_attributes, path_attributes, retrieve_attributes, search_attributes, traced_method
@@ -76,6 +77,7 @@ from .models import (
     ExtractionInstructions,
     ExtractionPrompts,
     GraphDiff,
+    HeldFact,
     InsertResult,
     InsertWarning,
     JsonValue,
@@ -83,6 +85,8 @@ from .models import (
     NamespaceInfo,
     NeighborsResult,
     PathResult,
+    QueryPlan,
+    QueryResult,
     Readiness,
     Relation,
     RetrievalResult,
@@ -662,11 +666,19 @@ class SelfGraph:
     async def initialize(self) -> None:
         """Create the store's ID constraints and indexes."""
         async with self._writing():
-            await self.store.initialize()
-            _warn_unisolated(self.store)
-            await self._load_schema()
-            require_schema_for_mode(self._schema_mode, self._schema)
+            await self._prepare()
             self._ready = True
+
+    async def _prepare(self, incoming: object = None) -> None:
+        """Initialize the store and load the namespace's stored schema.
+
+        @param incoming (object): the schema the coming write stores, which strict mode accepts, or None.
+        @return (None): nothing.
+        """
+        await self.store.initialize()
+        _warn_unisolated(self.store)
+        await self._load_schema()
+        require_schema_for_mode(self._schema_mode, self._schema or incoming)
 
     @asynccontextmanager
     async def _writing(self) -> AsyncIterator[None]:
@@ -839,6 +851,38 @@ class SelfGraph:
         if len(result.rows) > max_rows:
             raise cypher_rows_error(max_rows)
         return result
+
+    @_store_call
+    @counted("query")
+    async def query(self, plan: QueryPlan | Mapping[str, Any], **options: Unpack[_NoOptions]) -> QueryResult:
+        """Read rows with a typed plan instead of a Cypher string, on this graph's namespace only.
+
+        The plan names one node, or one relation between two nodes, and the fields to filter, return, and sort on. The
+        same plan runs on every store but Postgres, and cannot write. A relation is read in its current version.
+
+        Args:
+            plan: a QueryPlan, or a mapping with nodes, relations, where, select, order_by, and limit (1 to 1000).
+
+        Returns:
+            the rows, keyed by the selected fields, with the query and parameters the store ran.
+        """
+        check_options("query", options, [])
+        given = as_input(QueryPlan, plan, "query plan")
+        if given is None:
+            raise ValidationError("query plan cannot be null", field="plan")
+        reader = await self._reader()
+        wanted = resolve_plan(given, self._schema)
+        read = getattr(reader, "read_plan", None)
+        if read is None:
+            raise StoreError(f"{type(reader).__name__} cannot run a query plan", code="unsupported_read")
+        query, params, rows = await read(self.namespace, wanted)
+        columns = list(dict.fromkeys(given.select))
+        return QueryResult(
+            columns=columns,
+            rows=[{name: row[f"c{i}"] for i, name in enumerate(columns)} for row in rows],
+            query=query,
+            params=params,
+        )
 
     @overload
     async def retrieve(
@@ -1452,9 +1496,14 @@ class SelfGraph:
         """
         check_options("import_snapshot", options, [])
         checked = check_snapshot(rows)
-        written = await self._in_tx(lambda tx: restore_rows(tx, self.namespace, checked))
-        if self._schema is None:
-            await self._load_schema()
+        async with self._writing():
+            if not self._ready:
+                await self._prepare(snapshot_schema(checked))
+            _warm_write_patterns()
+            written = await self._run_tx(lambda tx: restore_rows(tx, self.namespace, checked), True)
+            if self._schema is None:
+                await self._load_schema()
+            self._ready = True
         return written
 
     @_store_call
@@ -1741,6 +1790,7 @@ class SelfGraph:
         chunking: Chunking = "tokens",
         fingerprint: str | None = None,
         held: frozenset[str] | None = None,
+        held_facts: Sequence[HeldFact] = (),
         sizes: tuple[int, int] | None = None,
         guard: Callable[[GraphPrimitives], Awaitable[None]] | None = None,
     ) -> InsertResult:
@@ -1767,6 +1817,8 @@ class SelfGraph:
         @param fingerprint (str | None): the extraction settings that produced the facts, stored on the source version.
         @param held (frozenset[str] | None): the lowercased names an item dropped from extraction named, whose facts an
             incomplete version keeps; None keeps every fact of an incomplete version.
+        @param held_facts (Sequence[HeldFact]): the extracted facts whose quote failed the check, reported with the
+            result; what older versions stated between the same entities is not retired.
         @param sizes (tuple[int, int] | None): the chunk size and overlap from chunk_sizes, or None for the defaults.
         @param guard (Callable[[GraphPrimitives], Awaitable[None]] | None): run in the transaction before
             replace_source replaces anything; what it raises cancels the write.
@@ -1990,7 +2042,8 @@ class SelfGraph:
                 stale = prior - produced - stated
                 if stale and not replace_source and not self._finishes_incomplete:
                     withheld = bool(stale - (await _ops._nodes_by_id(tx, ns, L_ENTITY, sorted(stale))).keys())
-                kept = await _ops.held_targets(tx, ns, stale, held) if incomplete and held is not None else set()
+                kept = await _ops.held_targets(tx, ns, stale, [held]) if incomplete and held is not None else set()
+                kept |= await _ops.restated_by_held(tx, ns, stale, held_facts)
                 if kept:
                     await _ops.record_evidence(tx, ns, kept, base_evidence, created_at)
                 retired, notes, marks = (
@@ -2051,6 +2104,7 @@ class SelfGraph:
                         *found,
                     )
                 ],
+                held=list(held_facts),
                 merges=merges,
                 tiers=used,
                 source_diff=diff,
