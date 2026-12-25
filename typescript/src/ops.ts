@@ -869,19 +869,22 @@ export const DIRECT = "";
 export const HAND: Evidence = evidenceOf({ source_id: "", source_version: ":manual" });
 /** The same once relations.end ended what it stated. */
 export const ENDED: Evidence = evidenceOf({ source_id: "", source_version: ":ended" });
+/** The mark of an entity that eraseSource kept only because a fact references it. */
+const KEPT: Evidence = evidenceOf({ source_id: "", source_version: ":kept" });
 
 /**
- * Whether a stored evidence row is the record that a target was also written without a source: HAND, or ENDED once
- * relations.end ended what the hand write stated, which then no longer keeps the relation current.
+ * Whether a stored evidence row names no source: HAND for a target also written without one, ENDED once
+ * relations.end ended what the hand write stated, which then no longer keeps the relation current, or KEPT for an
+ * entity that eraseSource kept only because a fact references it, which nobody wrote by hand.
  *
- * The row is stored only on an entity or relation that has other evidence too: one with no evidence at all was
- * written by hand. No read lists it, and it counts as no source.
+ * HAND and ENDED are stored only on an entity or relation that has other evidence too: one with no evidence at all
+ * was written by hand. No read lists any of them, and they count as no source.
  *
  * @param row ({ source_version?: unknown }): the stored evidence row.
- * @return (boolean): true for the record of a hand write.
+ * @return (boolean): true for a record that names no source.
  */
 export function isHand(row: { source_version?: unknown }): boolean {
-  return row.source_version === HAND.source_version || row.source_version === ENDED.source_version;
+  return [HAND, ENDED, KEPT].some((record) => row.source_version === record.source_version);
 }
 
 const handId = (target: string, record = HAND): string => ids.evidenceId(target, record);
@@ -1425,7 +1428,16 @@ export async function listEvidence(
 ): Promise<Evidence[]> {
   if (kind !== "entity") requireStr(`${kind} id`, given);
   const targetId = kind === "entity" ? ids.canonicalEntityId(given) : given;
-  const hidden = [...(await nodesById(runner, ns, L_EVIDENCE, [handId(targetId), handId(targetId, ENDED)])).keys()];
+  const hidden = [
+    ...(
+      await nodesById(
+        runner,
+        ns,
+        L_EVIDENCE,
+        [HAND, ENDED, KEPT].map((record) => handId(targetId, record)),
+      )
+    ).keys(),
+  ];
   const found = await runner.matchNodes(ns, L_EVIDENCE, {
     equals: { target_id: targetId },
     skip,
@@ -7870,8 +7882,9 @@ async function unstate(
  * evidence, settle the max_count endpoints and what the LLM judge retired only after those deletes so a fact they
  * displaced comes back from its own start, take the values only it stated off the facts that stay, then delete its
  * evidence, passages, versions, and node. A fact or entity also written without a source is kept, and so is an entity
- * that a kept fact still references. Who first wrote a preference or decision that stays is recorded, as HAND or in
- * the sourced_from of its other evidence, since erasing the source takes the proof away.
+ * that a kept fact still references, marked KEPT so the next source is not taken for a second writer. Who first wrote
+ * a preference or decision that stays is recorded, as HAND or in the sourced_from of its other evidence, since erasing
+ * the source takes the proof away.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -7895,7 +7908,9 @@ export async function eraseSource(
   const evidence = rows.map(idOf);
   const targets = dedupList(rows.map((row) => row.target_id as string));
   const support = await evidenceRowsOf(runner, ns, targets);
-  const others = [...support.values()].flat().filter((row) => (row.source_id ?? null) !== sourceId);
+  const others = [...support.values()]
+    .flat()
+    .filter((row) => (row.source_id ?? null) !== sourceId && row.source_version !== KEPT.source_version);
   const hand = await writtenByHand(runner, ns, targets, support);
   const shared = new Set([...hand, ...others.map((row) => row.target_id as string)]);
   const kinds = new Map<string, string[]>([
@@ -7943,6 +7958,10 @@ export async function eraseSource(
   for (const tid of [...hand].sort(comparePy)) {
     const row = encodeEvidenceProps({ ns, id: handId(tid), target_id: tid, evidence: HAND });
     told.push([handId(tid), { ...row, created_at: toIso(starts.get(tid)!)! }]);
+  }
+  for (const eid of [...held].sort(comparePy)) {
+    const id = handId(eid, KEPT);
+    told.push([id, encodeEvidenceProps({ ns, id, target_id: eid, evidence: KEPT })]);
   }
   for (const batch of batches(told)) await runner.upsertNodes(ns, L_EVIDENCE, batch);
   const known = now();
@@ -8152,7 +8171,7 @@ async function sourceSupport(
   );
   const active = (r: Props): boolean =>
     isHand(r) || r.source_version === `${r.source_id}:manual`
-      ? r.source_version !== ENDED.source_version
+      ? r.source_version !== ENDED.source_version && r.source_version !== KEPT.source_version
       : r.source_id === sourceId
         ? !restated && r.source_version === keep
         : !replaced.has(r.source_version as string);

@@ -961,19 +961,21 @@ async def _write_source_counts(runner: GraphPrimitives, ns: str, counts: Mapping
 DIRECT = ""
 HAND = Evidence(source_id="", source_version=":manual")
 ENDED = Evidence(source_id="", source_version=":ended")
+KEPT = Evidence(source_id="", source_version=":kept")
 
 
 def is_hand(row: Mapping[str, Any]) -> bool:
-    """Whether a stored evidence row is the record that a target was also written without a source: HAND, or ENDED
-    once relations.end ended what the hand write stated, which then no longer keeps the relation current.
+    """Whether a stored evidence row names no source: HAND for a target also written without one, ENDED once
+    relations.end ended what the hand write stated, which then no longer keeps the relation current, or KEPT for an
+    entity that erase_source kept only because a fact references it, which nobody wrote by hand.
 
-    The row is stored only on an entity or relation that has other evidence too: one with no evidence at all was
-    written by hand. No read lists it, and it counts as no source.
+    HAND and ENDED are stored only on an entity or relation that has other evidence too: one with no evidence at all
+    was written by hand. No read lists any of them, and they count as no source.
 
     @param row (Mapping[str, Any]): the stored evidence row.
-    @return (bool): True for the record of a hand write.
+    @return (bool): True for a record that names no source.
     """
-    return row.get("source_version") in (HAND.source_version, ENDED.source_version)
+    return row.get("source_version") in (HAND.source_version, ENDED.source_version, KEPT.source_version)
 
 
 def _hand_id(target: str, record: Evidence = HAND) -> str:
@@ -1367,7 +1369,7 @@ async def _plan_evidence(
     counts: dict[str, int] = {}
     added: dict[str, list[str]] = {}
     for evid, (target, ev, statements) in pending.items():
-        hand = ev in (HAND, ENDED)
+        hand = ev in (HAND, ENDED, KEPT)
         if hand and target not in new_targets:
             counts.setdefault(target, unread.get(target, 0) + len(sources_of.get(target, ())))
         if evid in stored:
@@ -1473,7 +1475,7 @@ async def list_evidence(
         target_id = _ids.canonical_entity_id(target_id)
     else:
         _ids._require_str(f"{kind} id", target_id)
-    hidden = await _nodes_by_id(runner, ns, L_EVIDENCE, [_hand_id(target_id), _hand_id(target_id, ENDED)])
+    hidden = await _nodes_by_id(runner, ns, L_EVIDENCE, [_hand_id(target_id, record) for record in (HAND, ENDED, KEPT)])
     rows = await runner.match_nodes(
         ns, L_EVIDENCE, equals={"target_id": target_id}, order_by="id", skip=skip, limit=limit + len(hidden)
     )
@@ -7234,8 +7236,9 @@ async def erase_source(
     its evidence, settle the max_count endpoints and what the LLM judge retired only after those deletes so a fact
     they displaced comes back from its own start, take the values only it stated off the facts that stay, then delete
     its evidence, passages, versions, and node. A fact or entity also written without a source is kept, and so is an
-    entity that a kept fact still references. Who first wrote a preference or decision that stays is recorded, as HAND
-    or in the sourced_from of its other evidence, since erasing the source takes the proof away.
+    entity that a kept fact still references, marked KEPT so the next source is not taken for a second writer. Who
+    first wrote a preference or decision that stays is recorded, as HAND or in the sourced_from of its other evidence,
+    since erasing the source takes the proof away.
 
     @param runner (GraphPrimitives): graph runner.
     @param ns (str): namespace.
@@ -7253,7 +7256,8 @@ async def erase_source(
     evidence = [row["id"] for row in rows]
     targets = _dedup_list(row["target_id"] for row in rows)
     support = await _evidence_of(runner, ns, targets)
-    others = [r for held_rows in support.values() for r in held_rows if r["source_id"] != source_id]
+    unrelated = (row for held_rows in support.values() for row in held_rows if row["source_id"] != source_id)
+    others = [row for row in unrelated if row["source_version"] != KEPT.source_version]
     hand = await _written_by_hand(runner, ns, targets, support)
     shared = {row["target_id"] for row in others} | hand
     kinds: dict[str, list[str]] = {"relation": [], "preference": [], "decision": [], "entity": []}
@@ -7286,6 +7290,7 @@ async def erase_source(
     for tid in sorted(hand):
         row = encode_evidence_props(ns=ns, id=_hand_id(tid), target_id=tid, evidence=HAND)
         told.append({**row, "created_at": to_iso(starts[tid])})
+    told += [encode_evidence_props(ns=ns, id=_hand_id(e, KEPT), target_id=e, evidence=KEPT) for e in sorted(held)]
     for batch in _batches([(row["id"], row) for row in told]):
         await runner.upsert_nodes(ns, L_EVIDENCE, batch)
     known = now()
@@ -7448,7 +7453,7 @@ async def _source_support(
 
     def active(r: dict) -> bool:
         if is_hand(r) or r["source_version"] == f"{r['source_id']}:manual":
-            return r["source_version"] != ENDED.source_version
+            return r["source_version"] not in (ENDED.source_version, KEPT.source_version)
         if r["source_id"] == source_id:
             return not restated and r["source_version"] == keep
         return r["source_version"] not in replaced
