@@ -930,24 +930,26 @@ def test_a_renamed_attribute_goes_back_to_the_value_each_writer_gave(first):
     assert '"ceo"' not in str([row.model_dump() for row in run(g.export_snapshot())])
 
 
-@pytest.mark.parametrize("hand", [True, False])
-def test_an_entity_kept_only_for_a_relation_is_not_taken_for_a_hand_write(hand):
-    g = fresh_graph("sources-kept-entity")
+def test_an_entity_kept_only_for_a_relation_is_not_taken_for_a_hand_write():
     ann = {"entities": [{"type": "Person", "name": "Ann"}]}
-    run(g.insert.text("Ann.", source_id="crm", facts=ann))
-    run(g.entities.create("Vim", "Tool"))
-    uses = run(g.relations.create("person:ann", "USES", "tool:vim"))
-    run(g.sources.erase("crm"))
-    if hand:
-        run(g.insert.facts(ann))
-    run(g.insert.text("Ann again.", source_id="wiki", facts=ann))
-    assert run(g.entities.get("person:ann")).source_count == 1
-    assert [e.source_id for e in run(g.entities.evidence("person:ann")).items] == ["wiki"]
-    run(g.sources.erase("wiki"))
-    run(g.insert.text("Ann once more.", source_id="hr", facts=ann))
-    run(g.relations.delete(uses.id))
-    run(g.sources.erase("hr"))
-    assert [e.id for e in run(g.entities.list()).items] == (["person:ann"] if hand else []) + ["tool:vim"]
+    left = {}
+    for hand in (True, False):
+        g = fresh_graph(f"sources-kept-entity-{hand}")
+        run(g.insert.text("Ann.", source_id="crm", facts=ann))
+        run(g.entities.create("Vim", "Tool"))
+        uses = run(g.relations.create("person:ann", "USES", "tool:vim"))
+        run(g.sources.erase("crm"))
+        if hand:
+            run(g.insert.facts(ann))
+        run(g.insert.text("Ann again.", source_id="wiki", facts=ann))
+        assert run(g.entities.get("person:ann")).source_count == 1
+        assert [e.source_id for e in run(g.entities.evidence("person:ann")).items] == ["wiki"]
+        run(g.sources.erase("wiki"))
+        run(g.insert.text("Ann once more.", source_id="hr", facts=ann))
+        run(g.relations.delete(uses.id))
+        run(g.sources.erase("hr"))
+        left[hand] = [e.id for e in run(g.entities.list()).items]
+    assert left == {True: ["person:ann", "tool:vim"], False: ["tool:vim"]}
 
 
 def test_an_erased_source_gives_back_the_newest_value_and_not_an_older_hand_write():

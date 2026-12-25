@@ -332,22 +332,26 @@ function suite(spec: StoreSpec): void {
     expect(JSON.stringify(await g.exportSnapshot())).not.toContain("ceo");
   });
 
-  it.each([false, true])("an entity kept only for a relation is not taken for a hand write (%s)", async (hand) => {
-    const g = open();
+  it("an entity kept only for a relation is not taken for a hand write", async () => {
     const ann = { entities: [PEOPLE[0]!] };
-    await g.insert.text("Ann.", { source_id: "crm", facts: ann });
-    await g.entities.create("Vim", "Tool");
-    const uses = await g.relations.create("person:ann", "USES", "tool:vim");
-    await g.sources.erase("crm");
-    if (hand) await g.insert.facts(ann);
-    await g.insert.text("Ann again.", { source_id: "wiki", facts: ann });
-    expect((await g.entities.get("person:ann"))!.source_count).toBe(1);
-    expect((await g.entities.evidence("person:ann")).items.map((e) => e.source_id)).toEqual(["wiki"]);
-    await g.sources.erase("wiki");
-    await g.insert.text("Ann once more.", { source_id: "hr", facts: ann });
-    await g.relations.delete(uses.id);
-    await g.sources.erase("hr");
-    expect((await g.entities.list()).items.map((e) => e.id)).toEqual(hand ? ["person:ann", "tool:vim"] : ["tool:vim"]);
+    const left: string[][] = [];
+    for (const hand of [true, false]) {
+      const g = open();
+      await g.insert.text("Ann.", { source_id: "crm", facts: ann });
+      await g.entities.create("Vim", "Tool");
+      const uses = await g.relations.create("person:ann", "USES", "tool:vim");
+      await g.sources.erase("crm");
+      if (hand) await g.insert.facts(ann);
+      await g.insert.text("Ann again.", { source_id: "wiki", facts: ann });
+      expect((await g.entities.get("person:ann"))!.source_count).toBe(1);
+      expect((await g.entities.evidence("person:ann")).items.map((e) => e.source_id)).toEqual(["wiki"]);
+      await g.sources.erase("wiki");
+      await g.insert.text("Ann once more.", { source_id: "hr", facts: ann });
+      await g.relations.delete(uses.id);
+      await g.sources.erase("hr");
+      left.push((await g.entities.list()).items.map((e) => e.id));
+    }
+    expect(left).toEqual([["person:ann", "tool:vim"], ["tool:vim"]]);
   });
 
   it("an erased source gives back the newest value and not an older hand write", async () => {
