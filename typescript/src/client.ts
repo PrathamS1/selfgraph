@@ -124,6 +124,7 @@ import {
   type SnapshotImport,
   type SnapshotRow,
   snapshotRows,
+  snapshotSchema,
 } from "./snapshot.js";
 import {
   clamp,
@@ -864,9 +865,7 @@ export class SelfGraph {
    */
   async importSnapshot(rows: readonly (SnapshotRow | Record<string, unknown>)[]): Promise<SnapshotImport> {
     const checked = checkSnapshot(rows);
-    const written = await this.graph.write((tx, ns) => restoreRows(tx, ns, checked));
-    if (this.schema === null) await this.graph.loadSchema();
-    return written;
+    return this.graph.restore((tx, ns) => restoreRows(tx, ns, checked), snapshotSchema(checked));
   }
 
   /**
