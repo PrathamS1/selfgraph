@@ -45,7 +45,7 @@ from ._install import (
 )
 from ._telemetry import set_entrypoint
 from .citations import CitationEvidence, check_citations
-from .code._changes import git_diff
+from .code._changes import git_diff, stale_files
 from .code._files import SKIPPED_RULES, check_roots, ignore_rules, is_directory, outer_rules
 from .code._ignore import ignored, parse_rules
 from .code._remote import _inside, remote_name
@@ -1299,7 +1299,8 @@ async def _code_impact(graph, args):
 
     @param graph (SelfGraph): the open graph.
     @param args (argparse.Namespace): the code impact arguments.
-    @return (ImpactResult | ChangeImpactResult): the impact, or the change impact for --diff and --since.
+    @return (ImpactResult | ChangeImpactResult): the impact, or the change impact for --diff and --since, with a notice
+        per file whose indexed text is not the one a work tree diff reads.
     """
     if [args.id, args.diff, args.since].count(None) != 2:
         raise ValidationError("code impact takes an id, --diff, or --since, exactly one of them", field="id")
@@ -1311,10 +1312,11 @@ async def _code_impact(graph, args):
         "as_of": args.as_of,
         "known_at": args.known_at,
         "at_commit": args.at_commit,
+        "tests": args.tests,
     }
     if args.id is not None:
         result = await graph.code.impact(args.id, **options)
-        if options["types"] is None and result.start.type == "File" and not result.reached:
+        if options["types"] is None and not args.tests and result.start.type == "File" and not result.reached:
             _note(
                 args,
                 f"{result.start.id!r} is a file, and impact found no calls to follow from it; pass --relation-type "
@@ -1322,7 +1324,11 @@ async def _code_impact(graph, args):
             )
         return result
     revisions, field = (args.diff, "diff") if args.since is None else (f"{args.since}...HEAD", "since")
-    return await graph.code.change_impact(git_diff(revisions, field), **options)
+    diff = git_diff(revisions, field)
+    result = await graph.code.change_impact(diff, **options)
+    if ".." not in revisions:
+        result.notices[:0] = await stale_files(graph, diff)
+    return result
 
 
 async def _code_commits(graph, args):
@@ -2263,10 +2269,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     cm.add_argument("id", nargs="?")
     cm.add_argument(
-        "--diff", metavar="RANGE", help="start from the declarations git diff RANGE changes, such as main...HEAD"
+        "--diff",
+        nargs="?",
+        const="HEAD",
+        metavar="RANGE",
+        help="start from the declarations git diff RANGE changes, such as main...HEAD (default HEAD: what is not "
+        "committed yet; run code index first)",
     )
     cm.add_argument("--since", metavar="REF", help="start from the declarations changed since REF: --diff REF...HEAD")
     cm.add_argument("--out", action="store_true", help="follow what it reaches instead of what reaches it")
+    cm.add_argument("--tests", action="store_true", help="list only what is in test code")
     cm.add_argument("--depth", type=int, help="most hops (default: until nothing new is reached)")
     _add_relation_type(cm, "follow this relation type instead (repeatable)")
     cm.add_argument("--limit", type=int, default=500, help="most entities to return (default 500)")

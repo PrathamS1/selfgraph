@@ -149,6 +149,7 @@ TOOL_OPTIONS: dict[str, dict[str, str]] = {
         "direction": "in lists what reaches the entity, out what it reaches.",
         "limit": "Most entities to return.",
         "max_depth": "Most hops to follow; default until nothing new is reached.",
+        "tests": "true lists only what is in test code.",
         "types": "Relation types to follow; default CALLS, CONSTRUCTS, and REFERENCES.",
     },
     "correct_relation": {"event_time": f"When the version really took effect, {_TIME}."},
