@@ -554,6 +554,7 @@ export function aliasList(name: string, items: readonly string[]): string[] {
 
 export const PAGE = 500;
 const BATCH = 1000;
+const MAX_PAGE = 8000;
 const TYPE_PREFIXES = 64;
 const LIVE_SLACK = 16;
 const LIVE_PAGE = 256;
@@ -562,25 +563,40 @@ const EXISTS_BATCH = 256;
 const WRITE_GENERATION_SLOTS = 16;
 
 /**
- * Call a skip/limit list function page by page until it runs dry or reaches the cap.
+ * Call a skip/limit list function page by page until it runs dry.
  *
  * @param fetch ((skip: number, limit: number) => Promise<T[]>): the list call.
- * @param cap (number): the most rows to read.
- * @param page (number): the rows to read per call.
+ * @param page (number): the rows to read in the first call; see pages.
  * @return (T[]): every row read, in store order.
  */
-export async function scan<T>(
-  fetch: (skip: number, limit: number) => Promise<T[]>,
-  cap = Number.POSITIVE_INFINITY,
-  page = PAGE,
-): Promise<T[]> {
+export async function scan<T>(fetch: (skip: number, limit: number) => Promise<T[]>, page = PAGE): Promise<T[]> {
   const out: T[] = [];
-  while (out.length < cap) {
-    const batch = await fetch(out.length, page);
-    out.push(...batch);
-    if (batch.length < page) break;
-  }
+  for await (const rows of pages(fetch, page)) out.push(...rows);
   return out;
+}
+
+/**
+ * Yield the pages of a skip/limit list function, each twice as long as the last up to MAX_PAGE.
+ *
+ * A store sorts every match again for each page, so growing pages keep a long read from repeating that sort for every few hundred rows. Only a page shorter than the first ends the read, as a server may cap a longer one.
+ *
+ * @param fetch ((skip: number, limit: number) => Promise<T[]>): the list call.
+ * @param page (number): the rows to read in the first call.
+ * @return (AsyncGenerator<T[]>): each non-empty page, in store order.
+ */
+export async function* pages<T>(
+  fetch: (skip: number, limit: number) => Promise<T[]>,
+  page = PAGE,
+): AsyncGenerator<T[]> {
+  let skip = 0;
+  let limit = page;
+  for (;;) {
+    const rows = await fetch(skip, limit);
+    if (rows.length) yield rows;
+    if (rows.length < page) return;
+    skip += rows.length;
+    limit = Math.max(page, Math.min(limit * 2, MAX_PAGE));
+  }
 }
 
 /**
@@ -702,7 +718,7 @@ export async function nodesWhere(
 ): Promise<Props[]> {
   const rows: Props[] = [];
   for (const batch of batches(values)) {
-    rows.push(...(await scan(nodeListing(runner, ns, label, { equals, any_of: { [key]: batch } }), Infinity, BATCH)));
+    rows.push(...(await scan(nodeListing(runner, ns, label, { equals, any_of: { [key]: batch } }), BATCH)));
   }
   return rows;
 }
@@ -1134,7 +1150,7 @@ async function heldSources(
   for (const batch of batches([...whole])) {
     for (const of of batches(sources)) {
       const listing = nodeListing(runner, ns, L_EVIDENCE, { any_of: { target_id: batch, source_id: of } });
-      rows.push(...(await scan(listing, Infinity, BATCH)));
+      rows.push(...(await scan(listing, BATCH)));
     }
   }
   const live = await liveSources(runner, ns, rows);
@@ -2831,7 +2847,7 @@ export function allEdges(
   filter: Omit<MatchEdgesOptions, "skip" | "limit">,
   page = BATCH,
 ): Promise<EdgeRow[]> {
-  return scan((skip, limit) => runner.matchEdges(ns, { ...filter, skip, limit }), Infinity, page);
+  return scan((skip, limit) => runner.matchEdges(ns, { ...filter, skip, limit }), page);
 }
 
 /**
@@ -2852,7 +2868,7 @@ export async function preferencesAbout(runner: Runner, ns: string, eids: Readonl
       equals: { about_entity: [...eids][0]! },
     });
   }
-  const profiles = (await scan(nodeListing(runner, ns, L_PROFILE, {}), Infinity, BATCH)).map(idOf);
+  const profiles = (await scan(nodeListing(runner, ns, L_PROFILE, {}), BATCH)).map(idOf);
   const current = await edgesAt(runner, ns, { from_label: L_PROFILE, current_only: true }, "from_in", profiles);
   current.sort((a, b) => comparePy(idOf(a.props), idOf(b.props)));
   return current.filter((e) => eids.has(e.props.about_entity as string));
@@ -6459,7 +6475,7 @@ export async function relationsAsOf(
   countSources = false,
 ): Promise<Relation[]> {
   if (asOf.scheduled) {
-    const rows = await scan((skip, limit) => listRelations(runner, ns, { ...anchor, skip, limit }), Infinity, BATCH);
+    const rows = await scan((skip, limit) => listRelations(runner, ns, { ...anchor, skip, limit }), BATCH);
     return withScheduled(
       rows,
       asOf,
@@ -6602,7 +6618,7 @@ export function entityAt(entity: Entity, history: PropertyVersion[], asOf: AsOf)
 export async function preferencesAsOf(runner: Runner, ns: string, asOf: AsOf | null): Promise<Preference[]> {
   const asked = explicit(asOf);
   if (asked === null) {
-    const rows = await scan((skip, limit) => listPreferences(runner, ns, { skip, limit }), Infinity, BATCH);
+    const rows = await scan((skip, limit) => listPreferences(runner, ns, { skip, limit }), BATCH);
     return withScheduled(rows, asOf, "preference");
   }
   const edges = (await allEdges(runner, ns, { from_label: L_PROFILE, to_label: null }, PAGE)).filter((e) =>
@@ -6811,9 +6827,15 @@ async function revisionToCorrect(
     const by = newest.invalidated_by
       ? newestEdge(await typedEdgeVersions(runner, ns, newest.invalidated_by, keep))
       : null;
-    if (by === null || versionOf(by).invalidated_by !== id) throw e;
+    if (by === null) throw e;
     if (kind === "relation") await runner.lockNode(ns, L_ENTITY, (newest as Relation).from_entity);
     else await runner.lockNode(ns, L_PROFILE, (newest as Preference).profile_id);
+    if (
+      versionOf(by).invalidated_by !== id &&
+      !(kind === "preference" && (await pendingPreferenceCorrection(runner, ns, newest as Preference, when, revision)))
+    ) {
+      throw e;
+    }
     current = newest;
   }
   const target = revision ?? current.revision;
@@ -7013,47 +7035,14 @@ export async function correctPreference(
   const was = preferenceOf(edge);
   const same = toIso(was.event_time) === toIso(when);
   const at = same ? now() : await writeCorrection(runner, ns, edge, was, when, L_PROFILE);
-  const opposite = STANCES.find((s) => s !== was.stance)!;
-  const rivalId = ids.preferenceId(was.subject_entity, opposite, was.key, was.value_entity);
-  const rivals = await typedEdgeVersions(runner, ns, rivalId, isPreferenceType);
-  const rivalEdge = newestEdge(rivals);
-  const mine = preferenceOf(edge);
-  if (rivalEdge === null) return { preference: mine, changed: [] };
-  const rival = preferenceOf(rivalEdge);
+  const groups = await oppositePreferenceVersions(runner, ns, was);
+  if (!groups.size) return { preference: preferenceOf(edge), changed: [] };
   const versions = await typedEdgeVersions(runner, ns, pid, isPreferenceType);
   const newest = newestEdge(versions)!;
   const start = runStart(versions.map(preferenceOf));
-  let rows: EdgeRow[];
-  let changed: string[];
-  if (rival.is_current) {
-    const revived = rivals.some((e) => revisionOf(e) === rival.revision - 1 && e.props.invalidated_by === pid);
-    if (!(revived && newest.props.is_current && epochMicros(start) <= epochMicros(effectiveTime(rival)))) {
-      return { preference: mine, changed: [] };
-    }
-    rows = [retiredEdge(newest, rivalId, effectiveTime(rival), at)];
-    changed = [pid];
-  } else if (rival.invalidated_by !== pid) {
-    return { preference: mine, changed: [] };
-  } else if (epochMicros(start) > epochMicros(effectiveTime(rival))) {
-    if (rival.invalidated_at && epochMicros(rival.invalidated_at) === epochMicros(start)) {
-      return { preference: mine, changed: [] };
-    }
-    rows = [retiredEdge(rivalEdge, pid, start, at)];
-    changed = [rivalId];
-  } else {
-    const back = {
-      ...rivalEdge.props,
-      invalidated_at: null,
-      invalidated_by: null,
-      invalidated_known_at: null,
-      is_current: true,
-      revision: rival.revision + 1,
-      created_at: toIso(at),
-      event_time: toIso(effectiveTime(rival)),
-    };
-    rows = [{ ...rivalEdge, props: back }, retiredEdge(newest, rivalId, effectiveTime(rival), at)];
-    changed = [pid, rivalId].sort(comparePy);
-  }
+  const rows = preferenceCorrectionRows(groups, newest, start, at);
+  if (!rows.length) return { preference: preferenceOf(edge), changed: [] };
+  const changed = [...new Set(rows.map((e) => idOf(e.props)))].sort(comparePy);
   const written = rows.map((e): EdgeWrite => [e.type, e.from_id, e.to_id, e.props]);
   precheckEdges(runner, ns, L_PROFILE, L_ENTITY, written);
   await schedule(
@@ -7064,6 +7053,132 @@ export async function correctPreference(
   await runner.createEdges(ns, L_PROFILE, L_ENTITY, written);
   const shown = rows.find((e) => e.props.id === pid && revisionOf(e) === was.revision) ?? edge;
   return { preference: preferenceOf(shown), changed };
+}
+
+/**
+ * Find versions of the opposite stance of the same subject, key and value, regardless of id.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param pref (Preference): the corrected preference.
+ * @return (Map<string, EdgeRow[]>): opposite preference versions grouped by stored id.
+ */
+async function oppositePreferenceVersions(
+  runner: Runner,
+  ns: string,
+  pref: Preference,
+): Promise<Map<string, EdgeRow[]>> {
+  const opposite = STANCES.find((s) => s !== pref.stance)!;
+  const groups = new Map<string, EdgeRow[]>();
+  const edges = await allEdges(runner, ns, {
+    from_label: L_PROFILE,
+    to_label: L_ENTITY,
+    type: preferenceEdgeType(opposite),
+    from_id: pref.profile_id,
+    to_id: pref.value_entity,
+    equals: { subject_entity: pref.subject_entity, key: pref.key },
+  });
+  for (const rivalEdge of edges) {
+    const id = idOf(rivalEdge.props);
+    const group = groups.get(id);
+    if (group === undefined) groups.set(id, [rivalEdge]);
+    else group.push(rivalEdge);
+  }
+  return groups;
+}
+
+/**
+ * Check whether the same correction still needs to settle an opposite preference after an interrupted write.
+ *
+ * @param runner (Runner): graph runner, with the preference's profile locked.
+ * @param ns (string): the namespace.
+ * @param pref (Preference): the newest, already retired preference.
+ * @param when (Date): the requested event time.
+ * @param revision (number | null): the revision to correct or null for the newest.
+ * @return (boolean): true only if the requested time is already written and further settlement is needed.
+ */
+async function pendingPreferenceCorrection(
+  runner: Runner,
+  ns: string,
+  pref: Preference,
+  when: Date,
+  revision: number | null,
+): Promise<boolean> {
+  const versions = await typedEdgeVersions(runner, ns, pref.id, isPreferenceType);
+  const target = versions.find((e) => revisionOf(e) === (revision ?? pref.revision));
+  if (!target || toIso(preferenceOf(target).event_time) !== toIso(when)) return false;
+  const groups = await oppositePreferenceVersions(runner, ns, pref);
+  const invalidator = groups.get(pref.invalidated_by ?? "");
+  if (!invalidator) return false;
+  const rival = preferenceOf(newestEdge(invalidator)!);
+  if (
+    !rival.is_current ||
+    toIso(rival.created_at) !== toIso(pref.invalidated_known_at) ||
+    !invalidator.some((e) => revisionOf(e) === rival.revision - 1 && e.props.invalidated_by === pref.id)
+  ) {
+    return false;
+  }
+  const newest = newestEdge(versions)!;
+  const start = runStart(versions.map(preferenceOf));
+  return preferenceCorrectionRows(groups, newest, start, now()).length > 0;
+}
+
+/**
+ * Resettle the opposite preferences affected by a corrected start, using their stored ids.
+ *
+ * @param groups (Map<string, EdgeRow[]>): opposite preference versions grouped by stored id.
+ * @param newest (EdgeRow): newest edge of the corrected preference.
+ * @param start (Date): start of its current stretch.
+ * @param at (Date): when the correction was written.
+ * @return (EdgeRow[]): changed edge rows, with the corrected preference retired at most once.
+ */
+function preferenceCorrectionRows(groups: Map<string, EdgeRow[]>, newest: EdgeRow, start: Date, at: Date): EdgeRow[] {
+  const pid = idOf(newest.props);
+  const rows: EdgeRow[] = [];
+  const resumed: [Date, string][] = [];
+  let restored = false;
+  for (const rivalId of [...groups.keys()].sort(comparePy)) {
+    const rivals = groups.get(rivalId)!;
+    const rivalEdge = newestEdge(rivals)!;
+    const rival = preferenceOf(rivalEdge);
+    const effective = effectiveTime(rival);
+    if (rival.is_current) {
+      const revived = rivals.some((e) => revisionOf(e) === rival.revision - 1 && e.props.invalidated_by === pid);
+      if (revived && epochMicros(start) <= epochMicros(effective)) resumed.push([effective, rivalId]);
+    } else if (rival.invalidated_by === pid) {
+      if (epochMicros(start) > epochMicros(effective)) {
+        if (!rival.invalidated_at || epochMicros(rival.invalidated_at) !== epochMicros(start)) {
+          rows.push(retiredEdge(rivalEdge, pid, start, at));
+        }
+      } else {
+        const back = {
+          ...rivalEdge.props,
+          invalidated_at: null,
+          invalidated_by: null,
+          invalidated_known_at: null,
+          is_current: true,
+          revision: rival.revision + 1,
+          created_at: toIso(at),
+          event_time: toIso(effective),
+        };
+        rows.push({ ...rivalEdge, props: back });
+        resumed.push([effective, rivalId]);
+        restored = true;
+      }
+    }
+  }
+  if (resumed.length && (restored || newest.props.is_current)) {
+    resumed.sort((a, b) => epochMicros(a[0]) - epochMicros(b[0]) || comparePy(a[1], b[1]));
+    const [effective, rivalId] = resumed[0]!;
+    if (
+      newest.props.invalidated_by !== rivalId ||
+      newest.props.invalidated_at !== toIso(effective) ||
+      !preferenceOf(newestEdge(groups.get(rivalId)!)!).is_current
+    ) {
+      rows.push(retiredEdge(newest, rivalId, effective, at));
+    }
+  }
+  return rows;
 }
 
 const versionsOf = (runner: Runner, ns: string, sourceId: string): Promise<Props[]> =>
@@ -7086,7 +7201,7 @@ export async function sourceTargets(
 ): Promise<Set<string>> {
   const versions = await versionsOf(runner, ns, sourceId);
   const replaced = new Set(versions.filter((row) => (row.replaced_by ?? null) !== null).map((row) => row.id as string));
-  const listed = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals: { source_id: sourceId } }), Infinity, BATCH);
+  const listed = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals: { source_id: sourceId } }), BATCH);
   const rows = listed.filter((row) => !replaced.has(row.source_version as string));
   if (only === null) return new Set(rows.map((row) => row.target_id as string));
   const others = new Set(rows.filter((row) => row.source_version !== only).map((row) => row.target_id as string));
@@ -7157,7 +7272,7 @@ function inheritedStart(
 
 /** List every version node of a source, linked or left unlinked by a failed insert. */
 const versionNodes = (runner: Runner, ns: string, sourceId: string): Promise<Props[]> =>
-  scan(nodeListing(runner, ns, L_SOURCE_VERSION, { equals: { source_id: sourceId } }), Infinity, BATCH);
+  scan(nodeListing(runner, ns, L_SOURCE_VERSION, { equals: { source_id: sourceId } }), BATCH);
 
 /** Keep the version ids no other version replaced, oldest first, by creation time and then id. */
 const unreplaced = (rows: Props[]): string[] =>
@@ -7214,8 +7329,8 @@ export async function retiredEntities(runner: Runner, ns: string, entityIds: rea
   const page = (filter: { from_in?: string[]; to_in?: string[] }) => (skip: number, limit: number) =>
     listRelations(runner, ns, { skip, limit, ...filter });
   for (const batch of batches(stale)) {
-    for (const rel of await scan(page({ from_in: batch }), Infinity, BATCH)) linked.add(rel.from_entity);
-    for (const rel of await scan(page({ to_in: batch }), Infinity, BATCH)) linked.add(rel.to_entity);
+    for (const rel of await scan(page({ from_in: batch }), BATCH)) linked.add(rel.from_entity);
+    for (const rel of await scan(page({ to_in: batch }), BATCH)) linked.add(rel.to_entity);
   }
   return new Set(stale.filter((eid) => !linked.has(eid)));
 }
@@ -7776,7 +7891,7 @@ export async function eraseSource(
   if ((await runner.getNode(ns, L_SOURCE, nodeId)) === null) {
     throw new NotFoundError("Source", sourceId, undefined, { namespace: ns });
   }
-  const rows = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals: { source_id: sourceId } }), Infinity, BATCH);
+  const rows = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals: { source_id: sourceId } }), BATCH);
   const evidence = rows.map(idOf);
   const targets = dedupList(rows.map((row) => row.target_id as string));
   const support = await evidenceRowsOf(runner, ns, targets);
@@ -7948,7 +8063,7 @@ export async function sourceQuotes(
   sourceId: string,
   at: AsOf | null,
 ): Promise<Array<[string, Evidence]>> {
-  const rows = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals: { source_id: sourceId } }), Infinity, BATCH);
+  const rows = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals: { source_id: sourceId } }), BATCH);
   if (!rows.length && (await runner.getNode(ns, L_SOURCE, ids.sourceNodeId(sourceId))) === null) {
     throw new NotFoundError("Source", sourceId, undefined, { namespace: ns });
   }
@@ -8280,7 +8395,7 @@ function nextVersion(
  */
 async function versionTargets(runner: Runner, ns: string, sourceId: string, version: string): Promise<string[]> {
   const equals = { source_id: sourceId, source_version: version };
-  const rows = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals }), Infinity, BATCH);
+  const rows = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals }), BATCH);
   return [...new Set(rows.map((row) => row.target_id as string))].sort(comparePy);
 }
 
