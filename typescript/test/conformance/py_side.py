@@ -6305,6 +6305,19 @@ async def supersede(graph):
         except ValidationError as exc:
             out["ended"].append([exc.code, exc.field, str(exc)])
     out["ended_evidence"] = [[e.source_id, e.quote] for e in (await fixing.relations.evidence(advises.id)).items]
+    pref_args = ("person:ann", "employer", "company:acme")
+    earlier_pref = await fixing.preferences.create(*pref_args, id="preference:z-survey", event_time="2020-01-01")
+    next_pref = await fixing.preferences.create(*pref_args, id="preference:a-note", event_time="2021-01-01")
+    avoided_pref = await fixing.preferences.create(
+        *pref_args, id="preference:review", stance="disinterest", event_time="2022-01-01"
+    )
+    corrected_pref = await fixing.preferences.correct(avoided_pref.id, event_time="2019-01-01")
+    out["custom_preference_correction"] = [
+        corrected_pref.changed,
+        corrected_pref.preference.invalidated_by,
+        _serde.json_iso(corrected_pref.preference.invalidated_at),
+        [(await fixing.preferences.get(p.id)).id for p in (earlier_pref, next_pref)],
+    ]
     return out
 
 

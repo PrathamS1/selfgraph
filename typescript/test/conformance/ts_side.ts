@@ -9336,6 +9336,24 @@ export async function supersede(graph: SelfGraph): Promise<Record<string, unknow
     }
   }
   const ended_evidence = (await fixing.relations.evidence(advises.id)).items.map((e) => [e.source_id, e.quote]);
+  const prefArgs = ["person:ann", "employer", "company:acme"] as const;
+  const earlierPref = await fixing.preferences.create(...prefArgs, {
+    id: "preference:z-survey",
+    event_time: "2020-01-01",
+  });
+  const nextPref = await fixing.preferences.create(...prefArgs, { id: "preference:a-note", event_time: "2021-01-01" });
+  const avoidedPref = await fixing.preferences.create(...prefArgs, {
+    id: "preference:review",
+    stance: "disinterest",
+    event_time: "2022-01-01",
+  });
+  const correctedPref = await fixing.preferences.correct(avoidedPref.id, { event_time: "2019-01-01" });
+  const customPreferenceCorrection = [
+    correctedPref.changed,
+    correctedPref.preference.invalidated_by,
+    jsonIso(correctedPref.preference.invalidated_at!),
+    [(await fixing.preferences.get(earlierPref.id))!.id, (await fixing.preferences.get(nextPref.id))!.id],
+  ];
   return {
     warnings,
     versions,
@@ -9363,6 +9381,7 @@ export async function supersede(graph: SelfGraph): Promise<Record<string, unknow
     corrected_too_late,
     ended,
     ended_evidence,
+    custom_preference_correction: customPreferenceCorrection,
   };
 }
 
