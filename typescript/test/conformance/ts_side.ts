@@ -944,6 +944,7 @@ function mcpReadOnly(): {
       "run_cypher",
       "upsert_facts",
       "get_entity",
+      "retreive",
       "nope",
     ].flatMap((name) =>
       [false, true].flatMap((readOnly) =>

@@ -86,7 +86,16 @@ import {
 } from "./schema.js";
 import { fromTables } from "./tables.js";
 import { RERANK_TIERS, SEED_TIERS } from "./tiers.js";
-import { checkOptions, hasControl, parseInterval, parseTime, rejectProtoKeys, requireNamespace } from "./validate.js";
+import {
+  checkOptions,
+  didYouMean,
+  hasControl,
+  parseInterval,
+  parseTime,
+  rejectProtoKeys,
+  requireNamespace,
+  suggestKey,
+} from "./validate.js";
 
 const WB_START = `(?<![${PY_WORD_CLASS}])`;
 const WB_END = `(?![${PY_WORD_CLASS}])`;
@@ -2021,7 +2030,8 @@ export function unknownTool(name: string, readOnly: boolean, tools: string, pinn
       );
     }
   }
-  return new ValidationError(`unknown tool ${pyRepr(name)}`);
+  const served = servedTools(readOnly, tools, pinned).map((t) => t.name);
+  return new ValidationError(`unknown tool ${pyRepr(name)}${didYouMean(suggestKey(name, served.sort()))}`);
 }
 
 interface CallToolRequest {
