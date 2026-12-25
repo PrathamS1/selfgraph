@@ -43,7 +43,7 @@ const quoting = (quotes: Record<string, string>, source_id = "memo") => ({
 
 const drifts = (text: string, quote: string, start_offset: number | null, end_offset: number | null) => {
   const evidence = { source_id: "memo", source_version: "", chunk_id: null, quote, start_offset, end_offset };
-  const found = quoteCheck("memo", text, [["relation:a", { ...evidence, confidence: null }]]);
+  const found = quoteCheck("memo", text, [["relation:a", { ...evidence, confidence: null, alignment: null }]]);
   return found.drifted.map((d) => d.status);
 };
 

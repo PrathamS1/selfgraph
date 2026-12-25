@@ -62,6 +62,7 @@ import {
   type Entity,
   type Evidence,
   entityError,
+  type HeldFact,
   type InsertResult,
   type InsertWarning,
   insertWarning,
@@ -446,6 +447,7 @@ export function evidenceFromInputs(
       start_offset: ev.start_offset,
       end_offset: ev.end_offset,
       confidence: ev.confidence,
+      alignment: ev.alignment,
     });
   });
 }
@@ -7151,16 +7153,18 @@ export async function replaceSource(
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param candidateIds (Iterable<string>): the candidate ids.
- * @param names (ReadonlySet<string>): the entity names or aliases to look for, matched by canonical name.
+ * @param groups (ReadonlyArray<Iterable<string>>): sets of entity names or aliases to look for, matched by canonical name.
+ * @param every (boolean): list only the candidates whose every end has a name of one set.
  * @return (Set<string>): the candidates with an endpoint, subject, value, actor, or outcome of such a name.
  */
 export async function heldTargets(
   runner: Runner,
   ns: string,
   candidateIds: Iterable<string>,
-  names: ReadonlySet<string>,
+  groups: ReadonlyArray<Iterable<string>>,
+  every = false,
 ): Promise<Set<string>> {
-  const candidates = names.size ? [...new Set(candidateIds)].sort(comparePy) : [];
+  const candidates = groups.some((names) => [...names].length) ? [...new Set(candidateIds)].sort(comparePy) : [];
   const traces = await nodesById(runner, ns, L_TRACE, candidates);
   const ends = new Map<string, Set<string>>();
   for (const rid of candidates) {
@@ -7178,20 +7182,44 @@ export async function heldTargets(
     L_ENTITY,
     [...new Set([...ends.values()].flatMap((e) => [...e]))].sort(comparePy),
   );
-  const held = new Map<string, Set<string>>();
-  const named = new Set<string>();
-  for (const [eid, row] of rows) {
+  const called = [...rows].map(([eid, row]) => {
     const type = row.type as string;
-    if (!held.has(type)) held.set(type, new Set([...names].map((n) => ids.canonicalName(type, n))));
-    const wanted = held.get(type)!;
-    if (
-      [row.name as string, ...((row.aliases as string[] | undefined) ?? [])].some((n) =>
-        wanted.has(ids.canonicalName(type, n)),
-      )
-    )
-      named.add(eid);
+    const names = [row.name as string, ...((row.aliases as string[] | undefined) ?? [])];
+    return { eid, type, names: names.map((n) => ids.canonicalName(type, n)) };
+  });
+  const found = new Set<string>();
+  for (const names of groups) {
+    const wanted = new Map<string, Set<string>>();
+    for (const { type } of called)
+      if (!wanted.has(type)) wanted.set(type, new Set([...names].map((n) => ids.canonicalName(type, n))));
+    const named = new Set(called.filter((e) => e.names.some((n) => wanted.get(e.type)!.has(n))).map((e) => e.eid));
+    for (const [rid, held] of ends) {
+      const hits = [...held].filter((e) => named.has(e)).length;
+      if (hits && (!every || hits === held.size)) found.add(rid);
+    }
   }
-  return new Set([...ends].filter(([, held]) => [...held].some((e) => named.has(e))).map(([rid]) => rid));
+  return found;
+}
+
+/**
+ * List the relations, preferences, and decisions among some ids that link the same entities as a held fact.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param candidateIds (Iterable<string>): the candidate ids.
+ * @param facts (readonly HeldFact[]): the held facts; each step of a held decision counts as one.
+ * @return (Set<string>): the candidates whose ends are all named by one held fact.
+ */
+export async function restatedByHeld(
+  runner: Runner,
+  ns: string,
+  candidateIds: Iterable<string>,
+  facts: readonly HeldFact[],
+): Promise<Set<string>> {
+  const keys = ["from_entity", "to_entity", "subject_entity", "value_entity", "actor_entity", "outcome_entity"];
+  const rows = facts.flatMap((held) => [held.fact, ...((held.fact.steps ?? []) as JsonObject[])]);
+  const ends = rows.map((row) => keys.map((key) => (row[key] as string | null) ?? "").filter((name) => pyStrip(name)));
+  return heldTargets(runner, ns, candidateIds, ends, true);
 }
 
 /**
