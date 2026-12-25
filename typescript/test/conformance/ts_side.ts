@@ -4463,10 +4463,12 @@ async function sourcesErase(graph: SelfGraph): Promise<object> {
   const works = { from_entity: "person:ann", type: "WORKS_AT", to_entity: "company:acme" };
   const knows = { from_entity: "person:ann", type: "KNOWS", to_entity: "company:bo" };
   const likes = { subject_entity: "person:ann", key: "firm", value_entity: "company:acme" };
+  const pick = { title: "Join", actor_entity: "person:ann" };
   const facts = {
     entities: people,
     relations: [{ ...works, properties: { note: "x", since: "2019" } }, knows],
     preferences: [{ ...likes, strength: 0.9, about_entity: "company:bo", properties: { via: "crm" } }],
+    decisions: [{ ...pick, summary: "s", rationale: "r", outcome_entity: "company:bo" }],
   };
   await g.entities.create("Bo", "Company");
   await g.insert.facts({ entities: [{ ...ann, aliases: [], properties: { team: "blue" } }] }, { source_id: "wiki" });
@@ -4475,6 +4477,7 @@ async function sourcesErase(graph: SelfGraph): Promise<object> {
     entities: people.slice(1, 2),
     relations: [{ ...works, properties: { since: "2019" } }],
     preferences: [{ ...likes, strength: 1.0 }],
+    decisions: [{ ...pick, summary: "wiki" }],
   };
   await g.insert.facts(wiki, { source_id: "wiki" });
   await g.preferences.update((await g.preferences.list()).items[0]!.id, { strength: 0.9 });
@@ -4521,8 +4524,10 @@ async function sourcesErase(graph: SelfGraph): Promise<object> {
   const undone = await capped.sources.erase("bad");
   const history = await capped.relations.versions(ids.relationId(works.from_entity, works.type, works.to_entity));
   const [pref] = (await g.preferences.list()).items;
+  const [decision] = (await g.decisions.list()).items;
   return {
     preference: [pref!.strength, pref!.about_entity, pref!.properties],
+    decision: [decision!.summary, decision!.rationale, decision!.outcome_entity],
     plan: counts(plan),
     done: [...counts(done), done.deleted_relation_versions],
     left: (await g.sources.list()).items.map((s) => s.source_id),

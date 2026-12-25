@@ -4533,7 +4533,7 @@ export async function unmerge(
   const left = moved.filter(([rw]) => rw.kind !== "relation" && !rw.existed);
   const back = left.filter(([rw]) => !handed.has(JSON.stringify([rw.kind, rw.id])));
   await moveEvidence(runner, ns, new Map(back.map(([rw, to]) => [rw.id, to.id])));
-  const named = left.filter(([rw]) => rw.original.about_entity === absorbedId);
+  const named = left.filter(([rw]) => [rw.original.about_entity, rw.original.outcome_entity].includes(absorbedId));
   await ops.renameStatedRefs(
     runner,
     ns,

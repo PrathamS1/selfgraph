@@ -69,6 +69,7 @@ import {
   type JsonObject,
   type NamespaceInfo,
   type Outcome,
+  type ParsedDecisionTraceInput,
   type ParsedEntityInput,
   type ParsedEvidenceInput,
   type ParsedExtraction,
@@ -1062,17 +1063,18 @@ function addValues(held: StatedValues, more: StatedValues): StatedValues {
   };
 }
 
-type FactKind = "preference";
+type FactKind = "preference" | "decision";
 
 const FACT_FIELDS: Record<FactKind, readonly string[]> = {
   preference: ["strength", "about_entity"],
+  decision: ["summary", "rationale", "outcome_entity"],
 };
-const REF_FIELDS: readonly string[] = ["about_entity"];
+const REF_FIELDS: readonly string[] = ["about_entity", "outcome_entity"];
 
 /**
- * The property values and own fields a preference gives, as its evidence record keeps them.
+ * The property values and own fields a preference or decision gives, as its evidence record keeps them.
  *
- * @param kind (FactKind): preference.
+ * @param kind (FactKind): preference or decision.
  * @param fact (object): the fact's fields, a null one left out.
  * @return (StatedValues): properties and fields, each left out when empty.
  */
@@ -1085,27 +1087,35 @@ function factValues(kind: FactKind, fact: object): StatedValues {
 }
 
 /**
- * The values an insert states for each preference, for recordEvidence to keep.
+ * The values an insert states for each preference and decision, for recordEvidence to keep.
  *
  * @param preferences (readonly ParsedPreferenceInput[]): the preferences to write.
- * @return (Map<string, StatedValues>): the values by preference id.
+ * @param decisions (readonly ParsedDecisionTraceInput[]): the decisions to write, before stored fields fill them in.
+ * @return (Map<string, StatedValues>): the values by preference or decision id.
  */
-export function statedFacts(preferences: readonly ParsedPreferenceInput[]): Map<string, StatedValues> {
+export function statedFacts(
+  preferences: readonly ParsedPreferenceInput[],
+  decisions: readonly ParsedDecisionTraceInput[],
+): Map<string, StatedValues> {
   const given = new Map<string, StatedValues>();
   for (const p of preferences) {
     const pid = p.id || ids.preferenceId(p.subject_entity, p.stance, p.key, p.value_entity);
     given.set(pid, addValues(given.get(pid) ?? {}, factValues("preference", p)));
   }
+  for (const d of decisions) {
+    const tid = d.id || ids.decisionId(d.actor_entity, d.title);
+    given.set(tid, addValues(given.get(tid) ?? {}, factValues("decision", d)));
+  }
   return given;
 }
 
 /**
- * Build the record of the hand write of each stored preference with no evidence, before a source
+ * Build the record of the hand write of each stored preference and decision with no evidence, before a source
  * writes over the values it gave.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
- * @param targets (readonly string[]): the preference ids the write is about to state.
+ * @param targets (readonly string[]): the preference and decision ids the write is about to state.
  * @param evidence (readonly Evidence[]): the write's source-level evidence, empty for a write without a source.
  * @return (Promise<NodeRow[]>): the evidence ids and properties to write, none for a write without a source.
  */
@@ -1123,11 +1133,13 @@ export async function handFacts(
     ns,
     sorted.filter((tid) => !backed.has(tid)),
   );
+  const traces = await nodesById(runner, ns, L_TRACE, [...starts.keys()]);
   const records: NodeRow[] = [];
   for (const [tid, start] of starts) {
-    const stored = newestEdge(await typedEdgeVersions(runner, ns, tid, isPreferenceType))!.props;
+    const trace = traces.get(tid);
+    const stored = trace ?? newestEdge(await typedEdgeVersions(runner, ns, tid, isPreferenceType))!.props;
     const properties = loadsStored<JsonObject>(stored, "properties_json", {}, "object");
-    const values = factValues("preference", { ...stored, properties });
+    const values = factValues(trace === undefined ? "preference" : "decision", { ...stored, properties });
     const row = encodeEvidenceProps({ ns, id: handId(tid), target_id: tid, evidence: HAND });
     records.push([handId(tid), { ...row, ...valuesProps(values), created_at: toIso(start)! }]);
   }
@@ -1135,7 +1147,7 @@ export async function handFacts(
 }
 
 /**
- * Store the records of hand writes handFacts built, for the preferences a source then wrote.
+ * Store the records of hand writes handFacts built, for the preferences and decisions a source then wrote.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -1155,7 +1167,7 @@ export async function writeHandFacts(
 }
 
 /**
- * Point the entity ids the evidence of some preferences keeps at the ids those entities now have.
+ * Point the entity ids the evidence of some preferences and decisions keeps at the ids those entities now have.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -7818,8 +7830,8 @@ export type SourceErased = Omit<SourceEraseResult, "source_id" | "dry_run">;
  * @param ns (string): the namespace.
  * @param eids (readonly string[]): the entity ids.
  * @param gone (ReadonlySet<string>): the relation, preference, and decision ids that do not count.
- * @param refs (ReadonlyMap<string, string | null>): the about_entity each preference an erase changes is left with; any
- *   other keeps its stored one.
+ * @param refs (ReadonlyMap<string, string | null>): the about_entity or outcome_entity each preference or decision an
+ *   erase changes is left with; any other keeps its stored one.
  * @return (Set<string>): the entity ids to keep.
  */
 async function entitiesHeld(
@@ -7850,9 +7862,12 @@ async function entitiesHeld(
   for (const edge of considered) if (!gone.has(edge.from_id)) held.add(edge.to_id);
   const left = new Set([...gone, ...refs.keys()]);
   for (const edge of about) if (!left.has(idOf(edge.props))) held.add(edge.props.about_entity as string);
-  for (const key of ["actor_entity", "outcome_entity"]) {
+  for (const [key, but] of [
+    ["actor_entity", gone],
+    ["outcome_entity", left],
+  ] as const) {
     for (const row of await nodesWhere(runner, ns, L_TRACE, key, eids)) {
-      if (!gone.has(idOf(row))) held.add(row[key] as string);
+      if (!but.has(idOf(row))) held.add(row[key] as string);
     }
   }
   for (const ref of refs.values()) if (ref !== null && wanted.has(ref)) held.add(ref);
@@ -8013,8 +8028,8 @@ async function unstate(
 }
 
 /**
- * Take the property values and fields only an erased source stated off the preferences that stay, every version
- * included.
+ * Take the property values and fields only an erased source stated off the preferences and decisions that stay,
+ * every preference version included.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -8022,8 +8037,8 @@ async function unstate(
  * @param others (readonly Props[]): the other evidence rows of the targets it backs.
  * @param staying (ReadonlySet<string>): the ids that stay, of any kind.
  * @param write (boolean): store the changes, or only work out the references they leave.
- * @return (Promise<Map<string, string | null>>): the about_entity each preference it changes is left with,
- *   by id.
+ * @return (Promise<Map<string, string | null>>): the about_entity or outcome_entity each preference or decision it
+ *   changes is left with, by id.
  */
 async function unstateFacts(
   runner: Runner,
@@ -8069,7 +8084,7 @@ async function unstateFacts(
 
   const refs = new Map<string, string | null>();
   const edges: EdgeWrite[] = [];
-  for (const pid of said.keys()) {
+  for (const pid of [...said.keys()].filter((t) => kindOf(t) === "preference")) {
     const versions = await typedEdgeVersions(runner, ns, pid, isPreferenceType);
     for (const edge of versions.sort((a, b) => revisionOf(a) - revisionOf(b))) {
       const old = loadsStored<JsonObject>(edge.props, "properties_json", {}, "object");
@@ -8087,6 +8102,30 @@ async function unstateFacts(
     }
   }
   if (write) for (const batch of batches(edges)) await runner.createEdges(ns, L_PROFILE, L_ENTITY, batch);
+  const tids = [...said.keys()].filter((t) => kindOf(t) === "decision");
+  for (const trace of await getTraces(runner, ns, tids)) {
+    const { summary, rationale, outcome_entity } = trace;
+    const fields = left(trace.id, "fields", { summary, rationale, outcome_entity });
+    const own = {
+      summary: (fields.summary as string | undefined) ?? null,
+      rationale: (fields.rationale as string | undefined) ?? null,
+      outcome_entity: (fields.outcome_entity as string | undefined) ?? null,
+    };
+    refs.set(trace.id, own.outcome_entity);
+    if (!write || deepEqual(own, { summary, rationale, outcome_entity })) continue;
+    await upsertTrace(runner, ns, {
+      tid: trace.id,
+      title: trace.title,
+      step_rel_ids: trace.steps.map((s) => s.relation_id),
+      actor_entity: trace.actor_entity,
+      ...own,
+      alternative_entities: trace.alternative_entities,
+      status: trace.status,
+      event_time: trace.event_time,
+      created_at: trace.created_at,
+      updated_at: trace.updated_at,
+    });
+  }
   return refs;
 }
 
@@ -10081,7 +10120,7 @@ export async function updateTrace(
       : fields[key] !== undefined
         ? (fields[key] as Exclude<UpdateTraceFields[K], undefined>)
         : fallback;
-  return upsertTrace(runner, ns, {
+  const written = await upsertTrace(runner, ns, {
     tid,
     title: pick("title", existing.title),
     step_rel_ids: pick(
@@ -10097,6 +10136,10 @@ export async function updateTrace(
     event_time: pick("event_time", existing.event_time),
     created_at: now(),
   });
+  const own = FACT_FIELDS.decision.filter((k) => k in fields || cleared.has(k as keyof UpdateTraceFields));
+  const given = Object.fromEntries(own.map((k) => [k, written[k as keyof DecisionTrace]]));
+  await editHand(runner, ns, new Map([[tid, { fields: given }]]));
+  return written;
 }
 
 export async function listTraces(

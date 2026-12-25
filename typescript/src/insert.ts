@@ -695,7 +695,7 @@ export class Insert {
       });
       if (judgment !== null) found.push(...(await judgment(createdAt)));
 
-      const values = ops.statedFacts(resolved.preferences);
+      const values = ops.statedFacts(resolved.preferences, resolved.decisions);
       const byHand = await ops.handFacts(tx, ns, [...values.keys()], baseEvidence);
       const written = await ops.upsertPreferences(
         tx,

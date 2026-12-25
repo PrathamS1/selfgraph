@@ -1067,3 +1067,60 @@ def test_1976_erase_follows_an_entity_a_shared_preference_names_through_a_merge_
         assert run(g.preferences.list()).items[0].about_entity == named
         run(g.sources.erase("b"))
         assert _preference_values(g) == [None] * 3, case
+
+
+def _shared_decision(summary=None, outcome=None, names=()):
+    """Facts that state one decision, with the given optional values.
+
+    @param summary (str | None): its summary, given as its rationale too.
+    @param outcome (str | None): its outcome_entity.
+    @param names (tuple[str, ...]): tools to state besides Redis.
+    @return (dict): the facts.
+    """
+    trace = {"title": "Pick db", "actor_entity": "person:ann", "summary": summary, "rationale": summary}
+    return {**_shared_preference(names=names), "decisions": [{**trace, "outcome_entity": outcome}]}
+
+
+def _decision_values(g):
+    [d] = run(g.decisions.list()).items
+    assert d.rationale == d.summary
+    return [d.summary, d.outcome_entity]
+
+
+def test_1976_erase_takes_back_what_only_that_source_said_of_a_shared_decision():
+    mine, theirs = ["why", "tool:pg"], ["SECRET", "tool:kv"]
+    full, secret = _shared_decision(*mine, names=["Pg"]), _shared_decision(*theirs, names=["Kv"])
+    values = {"nothing": [None] * 2, "mine": mine, "theirs": theirs}
+    for case, steps, whose in _shared_orders(_shared_decision(), full, secret, _shared_decision("SECRET-0")):
+        g = fresh_graph("src")
+        for source, facts in steps:
+            run(g.insert.facts(facts, source_id=source))
+        plan = run(g.sources.erase("b", dry_run=True))
+        done = run(g.sources.erase("b"))
+        assert _decision_values(g) == values[whose], case
+        assert plan.erased == done.erased, case
+        assert ("tool:kv" in {e.id for e in run(g.entities.list()).items}) == (whose == "theirs"), case
+        assert whose == "theirs" or "SECRET" not in run(g.retrieve("why did Ann pick db")).context, case
+
+
+def test_1976_erase_keeps_a_hand_edit_of_a_shared_decision():
+    for made, back in ((None, ["edited", None]), ("a", ["why", "tool:pg"])):
+        g = fresh_graph("src")
+        run(g.insert.facts(_shared_decision("why", "tool:pg", ["Pg"]), source_id=made))
+        run(g.insert.facts(_shared_decision("SECRET", "tool:kv", ["Kv"]), source_id="b"))
+        [d] = run(g.decisions.list()).items
+        run(g.decisions.update(d.id, summary="edited", rationale="edited", clear=["outcome_entity"]))
+        run(g.insert.facts(_shared_decision("SECRET", "tool:kv", ["Kv"]), source_id="b", event_time=utc(2020)))
+        run(g.sources.erase("b"))
+        assert _decision_values(g) == back, made
+
+
+def test_1976_erase_follows_an_entity_a_shared_decision_names_through_a_merge_and_a_rename():
+    for case in ("merge", "unmerge", "rename"):
+        g = fresh_graph("src")
+        run(g.insert.facts(_shared_decision(), source_id="a"))
+        run(g.insert.facts(_shared_decision("SECRET", "tool:kv", ["Kv"]), source_id="b"))
+        named = _rename_shared(g, case)
+        assert run(g.decisions.list()).items[0].outcome_entity == named
+        run(g.sources.erase("b"))
+        assert _decision_values(g) == [None] * 2, case

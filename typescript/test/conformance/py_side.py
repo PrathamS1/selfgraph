@@ -3289,12 +3289,14 @@ async def sources_erase(graph):
     knows = {"from_entity": "person:ann", "type": "KNOWS", "to_entity": "company:bo"}
     facts = {"entities": people, "relations": [{**works, "properties": {"note": "x", "since": "2019"}}, knows]}
     likes = {"subject_entity": "person:ann", "key": "firm", "value_entity": "company:acme"}
+    pick = {"title": "Join", "actor_entity": "person:ann"}
     facts["preferences"] = [{**likes, "strength": 0.9, "about_entity": "company:bo", "properties": {"via": "crm"}}]
+    facts["decisions"] = [{**pick, "summary": "s", "rationale": "r", "outcome_entity": "company:bo"}]
     await g.entities.create("Bo", "Company")
     await g.insert.facts({"entities": [{**ann, "aliases": [], "properties": {"team": "blue"}}]}, source_id="wiki")
     await g.insert.text("Ann works at Acme and knows Bo.", source_id="crm", facts=facts)
     wiki = {"entities": people[1:2], "relations": [{**works, "properties": {"since": "2019"}}]}
-    wiki["preferences"] = [{**likes, "strength": 1.0}]
+    wiki["preferences"], wiki["decisions"] = [{**likes, "strength": 1.0}], [{**pick, "summary": "wiki"}]
     await g.insert.facts(wiki, source_id="wiki")
     await g.preferences.update((await g.preferences.list()).items[0].id, strength=0.9)
     await g.insert.facts({"entities": people[1:2], "relations": [{**works, "properties": {"note": "x"}}]})
@@ -3323,9 +3325,10 @@ async def sources_erase(graph):
     )
     undone = await capped.sources.erase("bad")
     history = await capped.relations.versions(ids.relation_id(**works))
-    [pref] = (await g.preferences.list()).items
+    [pref], [decision] = (await g.preferences.list()).items, (await g.decisions.list()).items
     return {
         "preference": [pref.strength, pref.about_entity, pref.properties],
+        "decision": [decision.summary, decision.rationale, decision.outcome_entity],
         "plan": counts(plan),
         "done": [*counts(done), done.deleted_relation_versions],
         "left": [s.source_id for s in (await g.sources.list()).items],

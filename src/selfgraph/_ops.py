@@ -1153,14 +1153,14 @@ def _add_values(held: Mapping[str, Any], more: Mapping[str, Any]) -> dict[str, A
     return {k: v for k, v in (("properties", properties), ("aliases", aliases), ("fields", fields)) if v}
 
 
-_FACT_FIELDS = {"preference": ("strength", "about_entity")}
-_REF_FIELDS = ("about_entity",)
+_FACT_FIELDS = {"preference": ("strength", "about_entity"), "decision": ("summary", "rationale", "outcome_entity")}
+_REF_FIELDS = ("about_entity", "outcome_entity")
 
 
 def _fact_values(kind: str, fact: Mapping[str, Any]) -> dict[str, Any]:
-    """The property values and own fields a preference gives, as its evidence record keeps them.
+    """The property values and own fields a preference or decision gives, as its evidence record keeps them.
 
-    @param kind (str): preference.
+    @param kind (str): preference or decision.
     @param fact (Mapping[str, Any]): the fact's fields, a None one left out.
     @return (dict[str, Any]): properties and fields, each left out when empty.
     """
@@ -1168,28 +1168,34 @@ def _fact_values(kind: str, fact: Mapping[str, Any]) -> dict[str, Any]:
     return _add_values(stated_values(fact.get("properties")), {"fields": fields})
 
 
-def stated_facts(preferences: Iterable[PreferenceInput]) -> dict[str, dict[str, Any]]:
-    """The values an insert states for each preference, for record_evidence to keep.
+def stated_facts(
+    preferences: Iterable[PreferenceInput], decisions: Iterable[DecisionTraceInput]
+) -> dict[str, dict[str, Any]]:
+    """The values an insert states for each preference and decision, for record_evidence to keep.
 
     @param preferences (Iterable[PreferenceInput]): the preferences to write.
-    @return (dict[str, dict[str, Any]]): the values by preference id.
+    @param decisions (Iterable[DecisionTraceInput]): the decisions to write, before stored fields fill them in.
+    @return (dict[str, dict[str, Any]]): the values by preference or decision id.
     """
     given: dict[str, dict[str, Any]] = {}
     for p in preferences:
         pid = p.id or _ids.preference_id(p.subject_entity, p.stance, p.key, p.value_entity)
         given[pid] = _add_values(given.get(pid, {}), _fact_values("preference", p.model_dump()))
+    for d in decisions:
+        tid = d.id or _ids.decision_id(d.actor_entity, d.title)
+        given[tid] = _add_values(given.get(tid, {}), _fact_values("decision", d.model_dump()))
     return given
 
 
 async def hand_facts(
     runner: GraphPrimitives, ns: str, ids: Iterable[str], evidence: Collection[Evidence]
 ) -> list[tuple[str, dict]]:
-    """Build the record of the hand write of each stored preference with no evidence, before a source
+    """Build the record of the hand write of each stored preference and decision with no evidence, before a source
     writes over the values it gave.
 
     @param runner (GraphPrimitives): graph runner.
     @param ns (str): namespace.
-    @param ids (Iterable[str]): the preference ids the write is about to state.
+    @param ids (Iterable[str]): the preference and decision ids the write is about to state.
     @param evidence (Collection[Evidence]): the write's source-level evidence, empty for a write without a source.
     @return (list[tuple[str, dict]]): the evidence ids and properties to write, none for a write without a source.
     """
@@ -1199,10 +1205,12 @@ async def hand_facts(
     backed = await _evidence_of(runner, ns, ids)
     alone = [tid for tid in ids if tid not in backed]
     starts = await _first_written(runner, ns, alone)
+    traces = await _nodes_by_id(runner, ns, L_TRACE, list(starts))
     records = []
     for tid, start in starts.items():
-        stored = cast(dict, await _newest_edge(runner, ns, tid, _is_preference_type))["props"]
-        values = _fact_values("preference", {**stored, "properties": _stored_json(stored, "properties_json", {}, dict)})
+        kind = "decision" if tid in traces else "preference"
+        stored = traces.get(tid) or cast(dict, await _newest_edge(runner, ns, tid, _is_preference_type))["props"]
+        values = _fact_values(kind, {**stored, "properties": _stored_json(stored, "properties_json", {}, dict)})
         row = encode_evidence_props(ns=ns, id=_hand_id(tid), target_id=tid, evidence=HAND)
         records.append((row["id"], {**row, **_values_props(values), "created_at": to_iso(start)}))
     return records
@@ -1211,7 +1219,7 @@ async def hand_facts(
 async def write_hand_facts(
     runner: GraphPrimitives, ns: str, records: list[tuple[str, dict]], stated: Collection[str]
 ) -> None:
-    """Store the records of hand writes hand_facts built, for the preferences a source then wrote.
+    """Store the records of hand writes hand_facts built, for the preferences and decisions a source then wrote.
 
     @param runner (GraphPrimitives): graph runner.
     @param ns (str): namespace.
@@ -1226,7 +1234,7 @@ async def write_hand_facts(
 async def rename_stated_refs(
     runner: GraphPrimitives, ns: str, targets: Iterable[str], renamed: Mapping[str, str]
 ) -> None:
-    """Point the entity ids the evidence of some preferences keeps at the ids those entities now have.
+    """Point the entity ids the evidence of some preferences and decisions keeps at the ids those entities now have.
 
     @param runner (GraphPrimitives): graph runner.
     @param ns (str): namespace.
@@ -7183,8 +7191,8 @@ async def _entities_held(
     @param ns (str): namespace.
     @param eids (list[str]): the entity ids.
     @param gone (set[str]): the relation, preference, and decision ids that do not count.
-    @param refs (Mapping[str, str | None]): the about_entity each preference an erase changes is left with; any
-        other keeps its stored one.
+    @param refs (Mapping[str, str | None]): the about_entity or outcome_entity each preference or decision an erase
+        changes is left with; any other keeps its stored one.
     @return (set[str]): the entity ids to keep.
     """
     if not eids:
@@ -7207,8 +7215,8 @@ async def _entities_held(
     held.update(edge["to_id"] for edge in considered if edge["from_id"] not in gone)
     left = gone.union(refs)
     held.update(edge["props"]["about_entity"] for edge in about if edge["props"]["id"] not in left)
-    for key in ("actor_entity", "outcome_entity"):
-        held.update(row[key] for row in await _nodes_where(runner, ns, L_TRACE, key, eids) if row["id"] not in gone)
+    for key, but in (("actor_entity", gone), ("outcome_entity", left)):
+        held.update(row[key] for row in await _nodes_where(runner, ns, L_TRACE, key, eids) if row["id"] not in but)
     return held.union(wanted.intersection(refs.values()))
 
 
@@ -7336,8 +7344,8 @@ async def _unstate(
 async def _unstate_facts(
     runner: GraphPrimitives, ns: str, erased: list[dict], others: list[dict], targets: Iterable[str], write: bool
 ) -> dict[str, str | None]:
-    """Take the property values and fields only an erased source stated off the preferences that stay, every version
-    included.
+    """Take the property values and fields only an erased source stated off the preferences and decisions that stay,
+    every preference version included.
 
     @param runner (GraphPrimitives): graph runner.
     @param ns (str): namespace.
@@ -7345,12 +7353,13 @@ async def _unstate_facts(
     @param others (list[dict]): the other evidence rows of the targets it backs.
     @param targets (Iterable[str]): the ids that stay, of any kind.
     @param write (bool): store the changes, or only work out the references they leave.
-    @return (dict[str, str | None]): the about_entity each preference it changes is left with, by id.
+    @return (dict[str, str | None]): the about_entity or outcome_entity each preference or decision it changes is
+        left with, by id.
     """
     kinds = {t: kind for t in targets if (kind := lower(t.partition(":")[0])) in _FACT_FIELDS}
 
     def ordered(rows: list[dict]) -> list[tuple[str, dict[str, Any]]]:
-        """The values of the rows of those preferences, oldest first.
+        """The values of the rows of those preferences and decisions, oldest first.
 
         @param rows (list[dict]): evidence rows.
         @return (list[tuple[str, dict[str, Any]]]): each row's target and values.
@@ -7376,7 +7385,7 @@ async def _unstate_facts(
     def left(target: str, part: str, held: Mapping[str, Any]) -> dict[str, Any]:
         """The properties or fields left of a stored version.
 
-        @param target (str): the preference id.
+        @param target (str): the preference or decision id.
         @param part (str): properties or fields.
         @param held (Mapping[str, Any]): what the version holds.
         @return (dict[str, Any]): what stays, with other sources' values given back.
@@ -7388,7 +7397,7 @@ async def _unstate_facts(
 
     refs: dict[str, str | None] = {}
     rows = []
-    for pid in said:
+    for pid in (t for t in said if kinds[t] == "preference"):
         for edge in sorted(await _typed_edge_versions(runner, ns, pid, _is_preference_type), key=_revision):
             props, names = edge["props"], _FACT_FIELDS["preference"]
             old = _stored_json(props, "properties_json", {}, dict)
@@ -7405,6 +7414,21 @@ async def _unstate_facts(
                 rows.append((edge["type"], edge["from_id"], edge["to_id"], new))
     for batch in _batches(rows if write else []):
         await runner.create_edges(ns, L_PROFILE, L_ENTITY, batch)
+    for trace in await get_traces(runner, ns, [t for t in said if kinds[t] == "decision"]):
+        held = {k: getattr(trace, k) for k in _FACT_FIELDS["decision"]}
+        fields = left(trace.id, "fields", held)
+        refs[trace.id] = fields.get("outcome_entity")
+        if write and any(fields.get(k) != v for k, v in held.items()):
+            await upsert_trace(
+                runner,
+                ns,
+                tid=trace.id,
+                step_rel_ids=[s.relation_id for s in trace.steps],
+                created_at=trace.created_at,
+                updated_at=trace.updated_at,
+                **{k: fields.get(k) for k in held},
+                **trace.model_dump(include={"title", "actor_entity", "alternative_entities", "status", "event_time"}),
+            )
     return refs
 
 
@@ -9213,7 +9237,7 @@ async def update_trace(
     existing = await get_trace(runner, ns, tid)
     if existing is None:
         raise NotFoundError("DecisionTrace", tid, namespace=ns)
-    return await upsert_trace(
+    written = await upsert_trace(
         runner,
         ns,
         tid=tid,
@@ -9228,6 +9252,9 @@ async def update_trace(
         event_time=given.get("event_time", existing.event_time),
         created_at=now(),
     )
+    fields = {k: getattr(written, k) for k in _FACT_FIELDS["decision"] if k in given}
+    await edit_hand(runner, ns, {tid: {"fields": fields}})
+    return written
 
 
 async def list_traces(

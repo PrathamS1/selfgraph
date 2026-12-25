@@ -1981,7 +1981,7 @@ class SelfGraph:
             if judgment is not None:
                 found.extend(await judgment(created_at))
 
-            values = _ops.stated_facts(resolved.preferences)
+            values = _ops.stated_facts(resolved.preferences, resolved.decisions)
             by_hand = await _ops.hand_facts(tx, ns, values, base_evidence)
             preferences = await _ops.upsert_preferences(
                 tx,
