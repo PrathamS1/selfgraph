@@ -554,6 +554,7 @@ export function aliasList(name: string, items: readonly string[]): string[] {
 
 export const PAGE = 500;
 const BATCH = 1000;
+const MAX_PAGE = 8000;
 const TYPE_PREFIXES = 64;
 const LIVE_SLACK = 16;
 const LIVE_PAGE = 256;
@@ -562,25 +563,40 @@ const EXISTS_BATCH = 256;
 const WRITE_GENERATION_SLOTS = 16;
 
 /**
- * Call a skip/limit list function page by page until it runs dry or reaches the cap.
+ * Call a skip/limit list function page by page until it runs dry.
  *
  * @param fetch ((skip: number, limit: number) => Promise<T[]>): the list call.
- * @param cap (number): the most rows to read.
- * @param page (number): the rows to read per call.
+ * @param page (number): the rows to read in the first call; see pages.
  * @return (T[]): every row read, in store order.
  */
-export async function scan<T>(
-  fetch: (skip: number, limit: number) => Promise<T[]>,
-  cap = Number.POSITIVE_INFINITY,
-  page = PAGE,
-): Promise<T[]> {
+export async function scan<T>(fetch: (skip: number, limit: number) => Promise<T[]>, page = PAGE): Promise<T[]> {
   const out: T[] = [];
-  while (out.length < cap) {
-    const batch = await fetch(out.length, page);
-    out.push(...batch);
-    if (batch.length < page) break;
-  }
+  for await (const rows of pages(fetch, page)) out.push(...rows);
   return out;
+}
+
+/**
+ * Yield the pages of a skip/limit list function, each twice as long as the last up to MAX_PAGE.
+ *
+ * A store sorts every match again for each page, so growing pages keep a long read from repeating that sort for every few hundred rows. Only a page shorter than the first ends the read, as a server may cap a longer one.
+ *
+ * @param fetch ((skip: number, limit: number) => Promise<T[]>): the list call.
+ * @param page (number): the rows to read in the first call.
+ * @return (AsyncGenerator<T[]>): each non-empty page, in store order.
+ */
+export async function* pages<T>(
+  fetch: (skip: number, limit: number) => Promise<T[]>,
+  page = PAGE,
+): AsyncGenerator<T[]> {
+  let skip = 0;
+  let limit = page;
+  for (;;) {
+    const rows = await fetch(skip, limit);
+    if (rows.length) yield rows;
+    if (rows.length < page) return;
+    skip += rows.length;
+    limit = Math.max(page, Math.min(limit * 2, MAX_PAGE));
+  }
 }
 
 /**
@@ -702,7 +718,7 @@ export async function nodesWhere(
 ): Promise<Props[]> {
   const rows: Props[] = [];
   for (const batch of batches(values)) {
-    rows.push(...(await scan(nodeListing(runner, ns, label, { equals, any_of: { [key]: batch } }), Infinity, BATCH)));
+    rows.push(...(await scan(nodeListing(runner, ns, label, { equals, any_of: { [key]: batch } }), BATCH)));
   }
   return rows;
 }
@@ -1015,7 +1031,7 @@ async function heldSources(
   for (const batch of batches([...whole])) {
     for (const of of batches(sources)) {
       const listing = nodeListing(runner, ns, L_EVIDENCE, { any_of: { target_id: batch, source_id: of } });
-      rows.push(...(await scan(listing, Infinity, BATCH)));
+      rows.push(...(await scan(listing, BATCH)));
     }
   }
   const live = await liveSources(runner, ns, rows);
@@ -2616,7 +2632,7 @@ export function allEdges(
   filter: Omit<MatchEdgesOptions, "skip" | "limit">,
   page = BATCH,
 ): Promise<EdgeRow[]> {
-  return scan((skip, limit) => runner.matchEdges(ns, { ...filter, skip, limit }), Infinity, page);
+  return scan((skip, limit) => runner.matchEdges(ns, { ...filter, skip, limit }), page);
 }
 
 /**
@@ -2637,7 +2653,7 @@ export async function preferencesAbout(runner: Runner, ns: string, eids: Readonl
       equals: { about_entity: [...eids][0]! },
     });
   }
-  const profiles = (await scan(nodeListing(runner, ns, L_PROFILE, {}), Infinity, BATCH)).map(idOf);
+  const profiles = (await scan(nodeListing(runner, ns, L_PROFILE, {}), BATCH)).map(idOf);
   const current = await edgesAt(runner, ns, { from_label: L_PROFILE, current_only: true }, "from_in", profiles);
   current.sort((a, b) => comparePy(idOf(a.props), idOf(b.props)));
   return current.filter((e) => eids.has(e.props.about_entity as string));
@@ -6223,7 +6239,7 @@ export async function relationsAsOf(
   countSources = false,
 ): Promise<Relation[]> {
   if (asOf.scheduled) {
-    const rows = await scan((skip, limit) => listRelations(runner, ns, { ...anchor, skip, limit }), Infinity, BATCH);
+    const rows = await scan((skip, limit) => listRelations(runner, ns, { ...anchor, skip, limit }), BATCH);
     return withScheduled(
       rows,
       asOf,
@@ -6366,7 +6382,7 @@ export function entityAt(entity: Entity, history: PropertyVersion[], asOf: AsOf)
 export async function preferencesAsOf(runner: Runner, ns: string, asOf: AsOf | null): Promise<Preference[]> {
   const asked = explicit(asOf);
   if (asked === null) {
-    const rows = await scan((skip, limit) => listPreferences(runner, ns, { skip, limit }), Infinity, BATCH);
+    const rows = await scan((skip, limit) => listPreferences(runner, ns, { skip, limit }), BATCH);
     return withScheduled(rows, asOf, "preference");
   }
   const edges = (await allEdges(runner, ns, { from_label: L_PROFILE, to_label: null }, PAGE)).filter((e) =>
@@ -6927,7 +6943,7 @@ export async function sourceTargets(
 ): Promise<Set<string>> {
   const versions = await versionsOf(runner, ns, sourceId);
   const replaced = new Set(versions.filter((row) => (row.replaced_by ?? null) !== null).map((row) => row.id as string));
-  const listed = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals: { source_id: sourceId } }), Infinity, BATCH);
+  const listed = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals: { source_id: sourceId } }), BATCH);
   const rows = listed.filter((row) => !replaced.has(row.source_version as string));
   if (only === null) return new Set(rows.map((row) => row.target_id as string));
   const others = new Set(rows.filter((row) => row.source_version !== only).map((row) => row.target_id as string));
@@ -6998,7 +7014,7 @@ function inheritedStart(
 
 /** List every version node of a source, linked or left unlinked by a failed insert. */
 const versionNodes = (runner: Runner, ns: string, sourceId: string): Promise<Props[]> =>
-  scan(nodeListing(runner, ns, L_SOURCE_VERSION, { equals: { source_id: sourceId } }), Infinity, BATCH);
+  scan(nodeListing(runner, ns, L_SOURCE_VERSION, { equals: { source_id: sourceId } }), BATCH);
 
 /** Keep the version ids no other version replaced, oldest first, by creation time and then id. */
 const unreplaced = (rows: Props[]): string[] =>
@@ -7055,8 +7071,8 @@ export async function retiredEntities(runner: Runner, ns: string, entityIds: rea
   const page = (filter: { from_in?: string[]; to_in?: string[] }) => (skip: number, limit: number) =>
     listRelations(runner, ns, { skip, limit, ...filter });
   for (const batch of batches(stale)) {
-    for (const rel of await scan(page({ from_in: batch }), Infinity, BATCH)) linked.add(rel.from_entity);
-    for (const rel of await scan(page({ to_in: batch }), Infinity, BATCH)) linked.add(rel.to_entity);
+    for (const rel of await scan(page({ from_in: batch }), BATCH)) linked.add(rel.from_entity);
+    for (const rel of await scan(page({ to_in: batch }), BATCH)) linked.add(rel.to_entity);
   }
   return new Set(stale.filter((eid) => !linked.has(eid)));
 }
@@ -7615,7 +7631,7 @@ export async function eraseSource(
   if ((await runner.getNode(ns, L_SOURCE, nodeId)) === null) {
     throw new NotFoundError("Source", sourceId, undefined, { namespace: ns });
   }
-  const rows = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals: { source_id: sourceId } }), Infinity, BATCH);
+  const rows = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals: { source_id: sourceId } }), BATCH);
   const evidence = rows.map(idOf);
   const targets = dedupList(rows.map((row) => row.target_id as string));
   const others = (await nodesWhere(runner, ns, L_EVIDENCE, "target_id", targets)).filter(
@@ -7776,7 +7792,7 @@ export async function sourceQuotes(
   sourceId: string,
   at: AsOf | null,
 ): Promise<Array<[string, Evidence]>> {
-  const rows = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals: { source_id: sourceId } }), Infinity, BATCH);
+  const rows = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals: { source_id: sourceId } }), BATCH);
   if (!rows.length && (await runner.getNode(ns, L_SOURCE, ids.sourceNodeId(sourceId))) === null) {
     throw new NotFoundError("Source", sourceId, undefined, { namespace: ns });
   }
@@ -8077,7 +8093,7 @@ function nextVersion(
  */
 async function versionTargets(runner: Runner, ns: string, sourceId: string, version: string): Promise<string[]> {
   const equals = { source_id: sourceId, source_version: version };
-  const rows = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals }), Infinity, BATCH);
+  const rows = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals }), BATCH);
   return [...new Set(rows.map((row) => row.target_id as string))].sort(comparePy);
 }
 

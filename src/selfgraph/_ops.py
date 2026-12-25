@@ -151,6 +151,7 @@ DECISION_CLEARABLE = (
 _MAX_ID_BYTES = 1024
 _PAGE = 500
 _BATCH = 1000
+_MAX_PAGE = 8000
 _TYPE_PREFIXES = 64
 _RELATION_ID_BATCH = 256
 _EXISTS_BATCH = 256
@@ -768,21 +769,36 @@ def _alias_list(name: str, items: Iterable[str]) -> list[str]:
     return [a for a in aliases if not isinstance(a, str) or (a and casefold(a) != own)]
 
 
-async def _paged(fetch: Callable[..., Any], cap: int | None = None, page: int = _PAGE) -> list:
-    """Call a skip/limit list function page by page until it runs dry or reaches the cap.
+async def _paged(fetch: Callable[..., Any], page: int = _PAGE) -> list:
+    """Call a skip/limit list function page by page until it runs dry.
 
     @param fetch (Callable[..., Awaitable[list]]): the list call, given skip and limit as keywords.
-    @param cap (int | None): the most rows to read, or None for all.
-    @param page (int): the rows to read per call.
+    @param page (int): the rows to read in the first call; see _pages.
     @return (list): every row read, in store order.
     """
-    out: list = []
-    while cap is None or len(out) < cap:
-        batch = await fetch(skip=len(out), limit=page)
-        out.extend(batch)
-        if len(batch) < page:
-            break
-    return out
+    return [row async for rows in _pages(fetch, page) for row in rows]
+
+
+async def _pages(fetch: Callable[..., Any], page: int = _PAGE) -> AsyncIterator[list]:
+    """Yield the pages of a skip/limit list function, each twice as long as the last up to _MAX_PAGE.
+
+    A store sorts every match again for each page, so growing pages keep a long read from repeating that sort for
+    every few hundred rows. Only a page shorter than the first ends the read, as a server may cap a longer one.
+
+    @param fetch (Callable[..., Awaitable[list]]): the list call, given skip and limit as keywords.
+    @param page (int): the rows to read in the first call.
+    @return (AsyncIterator[list]): each non-empty page, in store order.
+    """
+    skip = 0
+    limit = page
+    while True:
+        rows = await fetch(skip=skip, limit=limit)
+        if rows:
+            yield rows
+        if len(rows) < page:
+            return
+        skip += len(rows)
+        limit = max(page, min(limit * 2, _MAX_PAGE))
 
 
 async def _keyset(fetch: Callable[[str | None, int], Awaitable[list]], page: int = _PAGE) -> AsyncIterator[list]:
