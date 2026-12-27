@@ -428,6 +428,7 @@ type StoredBefore = Map<string, [DecisionTrace | null, boolean]>;
  * @param exportedAt (Date | null): when the facts were exported, or null.
  * @param addsOnly (boolean): the graph's inserts may not change a stored decision.
  * @param before (StoredBefore): each decision of this insert as stored before it, and whether only its sources reversed it; added to, so a repeated id is judged by what was stored.
+ * @param refused (Set<string>): receives the id of a decision written by hand, which keeps every value.
  * @return ([ParsedDecisionTraceInput & { status: Status }, InsertWarning[]]): the decision to write, and its warnings.
  */
 async function overStored(
@@ -442,11 +443,15 @@ async function overStored(
   exportedAt: Date | null,
   addsOnly: boolean,
   before: StoredBefore,
+  refused: Set<string>,
 ): Promise<[ParsedDecisionTraceInput & { status: Status }, InsertWarning[]]> {
   const stored = await ops.getTrace(tx, ns, tid);
   if (sourceId !== null && stored !== null && epochMicros(stored.created_at) !== epochMicros(createdAt)) {
     const kept = await ops.keepHandWritten(tx, ns, sourceId, dec, stored);
-    if (kept !== null) return kept;
+    if (kept !== null) {
+      refused.add(tid);
+      return kept;
+    }
   }
   const revived = stored !== null && (await ops.reversedBySource(tx, ns, stored));
   if (!before.has(tid)) before.set(tid, [stored, revived]);
@@ -513,6 +518,41 @@ function decisionKey(tid: string, dec: { outcome_entity?: unknown; alternative_e
 function beforeMerges(resolution: Resolution | null): Map<string, JsonObject> {
   const rewrites = (resolution?.merges ?? []).flatMap((rec) => rec.rewrites.filter((rw) => rw.kind === "decision"));
   return new Map(rewrites.map((rw) => [decisionKey(rw.id, rw.rewritten), rw.original]));
+}
+
+/**
+ * The id a decision is stored under.
+ *
+ * @param dec (JsonObject): the decision, with resolved ids.
+ * @return (string): its own id, or the one its actor and title give.
+ */
+const tidOf = (dec: JsonObject): string =>
+  (dec.id as string | null) || ids.decisionId((dec.actor_entity as string | null) ?? null, dec.title as string);
+
+/**
+ * The merges that gave the preferences and decisions of an insert the entity ids they name. A rewrite of a decision that took nothing from the insert is dropped when the decision had the same id before the merge, so an unmerge does not write what the insert did not.
+ *
+ * @param resolution (Resolution | null): the planned resolution, or null without a resolver.
+ * @param refused (ReadonlySet<string>): the ids of the decisions that kept every stored value.
+ * @return (Map<string, Record<string, string[]>>): by preference or decision id, the merge ids behind each field.
+ */
+function mergedRefs(
+  resolution: Resolution | null,
+  refused: ReadonlySet<string>,
+): Map<string, Record<string, string[]>> {
+  const through = new Map<string, Record<string, string[]>>();
+  for (const rec of resolution?.merges ?? []) {
+    rec.rewrites = rec.rewrites.filter((rw) => !refused.has(rw.id) || tidOf(rw.original) !== rw.id);
+    for (const rw of rec.rewrites) {
+      if (refused.has(rw.id)) continue;
+      for (const key of ops.REF_FIELDS) {
+        const [was, now] = [rw.original[key] ?? null, rw.rewritten[key] ?? null];
+        if (was === now) continue;
+        through.set(rw.id, { ...through.get(rw.id), [key]: [ids.entityMergeId(String(now), String(was))] });
+      }
+    }
+  }
+  return through;
 }
 
 /**
@@ -998,7 +1038,7 @@ export class Insert {
       if (judgment !== null) found.push(...(await judgment(createdAt)));
       report(1);
 
-      const values = ops.statedFacts(resolved.preferences);
+      const values = ops.statedFacts(resolved.preferences, resolved.decisions);
       const byHand = await ops.handFacts(tx, ns, [...values.keys()], baseEvidence);
       const written = await ops.upsertPreferences(
         tx,
@@ -1017,6 +1057,8 @@ export class Insert {
       const decisions = [];
       const originals = beforeMerges(resolution);
       const earlier: StoredBefore = new Map();
+      const taken: typeof values = new Map();
+      const refused = new Set<string>();
       for (const given of resolved.decisions) {
         const tid = given.id || ids.decisionId(given.actor_entity, given.title);
         await tx.lockNode(ns, L_TRACE, tid);
@@ -1032,7 +1074,9 @@ export class Insert {
           facts.exported_at,
           this.graph.adds_only,
           earlier,
+          refused,
         );
+        taken.set(tid, { ...taken.get(tid), ...ops.takenValues(given, dec) });
         found.push(...notes);
         decisions.push(
           await ops.upsertTrace(tx, ns, {
@@ -1054,8 +1098,14 @@ export class Insert {
       report(3);
       const stated = new Set([...preferences.map((p) => p.id), ...decisions.map((d) => d.id)]);
       await ops.writeHandFacts(tx, ns, byHand, stated);
-      const since = new Map(preferences.map((p) => [p.id, p.created_at]));
-      const given = new Map([...values].map(([id, v]) => [id, ops.saying(v, createdAt, since.get(id))]));
+      const since = new Map([
+        ...preferences.map((p) => [p.id, p.created_at] as const),
+        ...decisions.map((d) => [d.id, d.updated_at] as const),
+      ]);
+      const through = mergedRefs(resolution, refused);
+      const given = new Map(
+        [...values, ...taken].map(([id, v]) => [id, ops.saying(v, createdAt, since.get(id), through.get(id))]),
+      );
       await ops.recordEvidence(tx, ns, stated, baseEvidence, createdAt, given);
 
       const merges =
