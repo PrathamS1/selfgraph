@@ -62,6 +62,9 @@ await forEachStore("erase of a shared preference (#1976)", (store) => {
     ["a nothing, b 0.3, b 0.6, edit 0.3", [0.3, null, null]],
     ["a mine, edit clear, b theirs", NOTHING],
     ["a mine, edit 0.4, edit 0.5, a 0.6, b theirs", [0.6, "tool:pg", "mine"]],
+    ["a 0.2, edit 0.4, a 0.6, b 0.4", [0.6, null, null]],
+    ["a 0.2, b 0.4, edit 0.4", [0.4, null, null]],
+    ["a 0.4, c 0.2, b 0.4, a 0.4", [0.4, null, null]],
     ["a note:mine, b note:", [null, null, "mine"]],
     ["a note:mine, c note:, b theirs", NOTHING],
     ["hand note:mine, edit note:, b theirs", NOTHING],
@@ -87,6 +90,33 @@ await forEachStore("erase of a shared preference (#1976)", (store) => {
     expect((await g.preferences.get(p!.id))!.strength).toBe(0.4);
     expect((await g.sources.erase("a")).erased).toContain(p!.id);
     expect((await g.preferences.list()).items).toEqual([]);
+  });
+
+  it("keeps a hand edit of a preference stated again on the survivor after an unmerge", async () => {
+    const g = open();
+    await g.entities.create("Store", "Tool");
+    const state = (source_id: string, name: string, strength: number) => {
+      const value_entity = `tool:${name.toLowerCase()}`;
+      const preferences = [{ subject_entity: "person:ann", key: "db", value_entity, strength }];
+      const entities = [
+        { type: "Person", name: "Ann" },
+        { type: "Tool", name },
+      ];
+      return g.insert.facts({ entities, preferences }, { source_id });
+    };
+    await state("z", "Kv", 0.1);
+    const old = preferenceId("person:ann", "preference", "db", "tool:kv");
+    const survivor = preferenceId("person:ann", "preference", "db", "tool:store");
+    await g.preferences.update(old, { strength: 0.15 });
+    await g.preferences.create("person:ann", "db", "tool:kv", { stance: "disinterest" });
+    const [merge] = (await g.entities.merge("tool:store", "tool:kv")).merges;
+    await state("a", "Store", 0.2);
+    await g.preferences.update(survivor, { strength: 0.4 });
+    await state("c", "Store", 0.8);
+    await g.entities.unmerge(merge!.id);
+    await g.sources.erase("c");
+    const newest = async (id: string) => (await g.preferences.versions(id, { newest_first: true }))[0]!.strength;
+    expect([await newest(survivor), await newest(old)]).toEqual([0.4, 0.15]);
   });
 
   it.each([

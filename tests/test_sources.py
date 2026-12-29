@@ -1901,6 +1901,9 @@ def test_1976_erase_gives_back_what_the_other_writers_said_of_a_shared_preferenc
         ("a nothing, b 0.3, b 0.6, edit 0.3", [0.3, None, None]),
         ("a mine, edit clear, b theirs", _NOTHING),
         ("a mine, edit 0.4, edit 0.5, a 0.6, b theirs", [0.6, *_MINE[1:]]),
+        ("a 0.2, edit 0.4, a 0.6, b 0.4", [0.6, None, None]),
+        ("a 0.2, b 0.4, edit 0.4", [0.4, None, None]),
+        ("a 0.4, c 0.2, b 0.4, a 0.4", [0.4, None, None]),
         ("a note:mine, b note:", [None, None, "mine"]),
         ("a note:mine, c note:, b theirs", _NOTHING),
         ("hand note:mine, edit note:, b theirs", _NOTHING),
@@ -1928,6 +1931,33 @@ def test_1976_a_hand_edit_does_not_keep_a_preference_whose_sources_are_erased():
     assert run(g.preferences.get(p.id)).strength == 0.4
     assert p.id in run(g.sources.erase("a")).erased
     assert run(g.preferences.list()).items == []
+
+
+def test_1976_an_unmerge_keeps_a_hand_edit_of_a_preference_stated_again_on_the_survivor():
+    g = fresh_graph("src")
+    run(g.entities.create("Store", "Tool"))
+
+    def state(source, name, strength):
+        tool = {"type": "Tool", "name": name}
+        pref = {"subject_entity": "person:ann", "key": "db", "value_entity": f"tool:{name.lower()}"}
+        facts = {
+            "entities": [{"type": "Person", "name": "Ann"}, tool],
+            "preferences": [{**pref, "strength": strength}],
+        }
+        run(g.insert.facts(facts, source_id=source))
+
+    state("z", "Kv", 0.1)
+    old, new = (preference_id("person:ann", "preference", "db", f"tool:{name}") for name in ("kv", "store"))
+    run(g.preferences.update(old, strength=0.15))
+    run(g.preferences.create("person:ann", "db", "tool:kv", stance="disinterest"))
+    [merge] = run(g.entities.merge("tool:store", "tool:kv")).merges
+    state("a", "Store", 0.2)
+    run(g.preferences.update(new, strength=0.4))
+    state("c", "Store", 0.8)
+    run(g.entities.unmerge(merge.id))
+    run(g.sources.erase("c"))
+    assert run(g.preferences.versions(new, newest_first=True))[0].strength == 0.4
+    assert run(g.preferences.versions(old, newest_first=True))[0].strength == 0.15
 
 
 def _move_entity(g, case):

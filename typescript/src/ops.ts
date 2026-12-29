@@ -1117,19 +1117,22 @@ export function statedValues(properties?: Props | null, aliases: readonly string
 
 /**
  * Add one statement's values to those an evidence record holds, a later property value winning. The values of a
- * preference are all kept, oldest first, a repeated one only when stating it changed the preference.
+ * preference are all kept, oldest first, a repeated one only when the preference was written since.
  *
  * @param held (StatedValues): the values held.
- * @param more (StatedValues & { changed?: boolean }): the values added.
+ * @param more (StatedValues & { since?: string }): the values added.
  * @return (StatedValues): properties, aliases, and said, each left out when empty.
  */
-function addValues(held: StatedValues, more: StatedValues & { changed?: boolean }): StatedValues {
+function addValues(held: StatedValues, more: StatedValues & { since?: string }): StatedValues {
   const properties = { ...held.properties, ...more.properties };
   const aliases = dedupList([...(held.aliases ?? []), ...(more.aliases ?? [])]);
   const said = { ...held.said };
   for (const [key, given] of Object.entries(more.said ?? {})) {
     const old = said[key] ?? [];
-    if (more.changed || !old.length || !deepEqual(old.at(-1)![0], given.at(-1)![0])) said[key] = [...old, ...given];
+    const last = old.at(-1);
+    if (!last || comparePy(last[1], more.since ?? "") < 0 || !deepEqual(last[0], given.at(-1)![0])) {
+      said[key] = [...old, ...given];
+    }
   }
   return {
     ...(Object.keys(properties).length ? { properties } : {}),
@@ -1164,13 +1167,18 @@ function factValues(kind: FactKind, fact: object): JsonObject {
  *
  * @param values (JsonObject): the values, as factValues gives them.
  * @param at (Date | string): when they were stated.
- * @param changed (boolean): stating them changed the stored fact.
- * @return (StatedValues & { changed: boolean }): the values for addValues.
+ * @param since (Date | string | null): when the stored fact was last written, this write included.
+ * @return (StatedValues & { since: string }): the values for addValues.
  */
-export function saying(values: JsonObject, at: Date | string, changed: boolean): StatedValues & { changed: boolean } {
-  const time = typeof at === "string" ? at : toIso(at)!;
+export function saying(
+  values: JsonObject,
+  at: Date | string,
+  since: Date | string | null = null,
+): StatedValues & { since: string } {
+  const stamp = (t: Date | string | null): string => (typeof t === "string" ? t : (toIso(t) ?? ""));
+  const time = stamp(at);
   const said = Object.entries(values).map(([k, v]): [string, Statement[]] => [k, [[v, time, []]]]);
-  return { said: Object.fromEntries(said), changed };
+  return { said: Object.fromEntries(said), since: stamp(since) };
 }
 
 /**
@@ -1216,7 +1224,7 @@ export async function handFacts(
       const properties = loadsStored<JsonObject>(props, "properties_json", {}, "object");
       const dropped = Object.fromEntries(Object.keys(said.said ?? {}).map((k) => [k, null]));
       const values = { ...dropped, ...factValues("preference", { ...props, properties }) };
-      said = addValues(said, saying(values, props.created_at as string, false));
+      said = addValues(said, saying(values, props.created_at as string));
     }
     const row = encodeEvidenceProps({ ns, id: handId(tid), target_id: tid, evidence: HAND });
     records.push([handId(tid), { ...row, ...valuesProps(said), created_at: toIso(start)! }]);
@@ -1253,9 +1261,17 @@ export async function writeHandFacts(
  * @param target (string): the preference id.
  * @param values (JsonObject): the values set, as factValues gives them, null for one cleared.
  * @param at (string): the update's timestamp.
+ * @param since (string): when the target was last written, which an update that changes nothing is not.
  * @return (Promise<void>): nothing.
  */
-async function editHandFact(runner: Runner, ns: string, target: string, values: JsonObject, at: string) {
+async function editHandFact(
+  runner: Runner,
+  ns: string,
+  target: string,
+  values: JsonObject,
+  at: string,
+  since: string,
+): Promise<void> {
   const [hand, edited] = [handId(target), handId(target, EDITED)];
   const rows = await nodesById(runner, ns, L_EVIDENCE, [hand, edited]);
   let row = rows.get(hand) ?? rows.get(edited);
@@ -1264,7 +1280,7 @@ async function editHandFact(runner: Runner, ns: string, target: string, values: 
     if (!held.length) return;
     row = { ...encodeEvidenceProps({ ns, id: edited, target_id: target, evidence: EDITED }), created_at: at };
   }
-  const said = addValues(evidenceValues(row), saying(values, at, true));
+  const said = addValues(evidenceValues(row), saying(values, at, since));
   await runner.upsertNode(ns, L_EVIDENCE, idOf(row), { ...row, ...valuesProps(said) });
 }
 
@@ -1308,6 +1324,25 @@ export async function renameStatedRefs(
     if (!deepEqual(said, old)) changed.push([idOf(row), { ...row, ...valuesProps({ ...values, said }) }]);
   }
   for (const batch of batches(changed)) await runner.upsertNodes(ns, L_EVIDENCE, batch);
+}
+
+/**
+ * Take the values stated from some time on off the EDITED records among some evidence rows.
+ *
+ * @param rows (readonly Props[]): evidence rows.
+ * @param at (string): the time.
+ * @return (Props[]): the rows, without an EDITED record that has no value left.
+ */
+export function editsBefore(rows: readonly Props[], at: string): Props[] {
+  return rows.flatMap((row) => {
+    if (row.source_version !== EDITED.source_version) return [row];
+    const said = Object.entries(evidenceValues(row).said ?? {})
+      .map(([k, v]): [string, Statement[]] => [k, v.filter(([, when]) => comparePy(when, at) < 0)])
+      .filter(([, v]) => v.length);
+    if (!said.length) return [];
+    const { ref: _, ...bare } = row;
+    return [{ ...bare, ...valuesProps({ said: Object.fromEntries(said) }) }];
+  });
 }
 
 /**
@@ -9601,9 +9636,13 @@ async function unstateFacts(
     const out: Props = { ...held };
     for (const [key, said] of gone.get(target)!) {
       const value = held[key] ?? null;
-      if (!said.some(([v, when]) => deepEqual(v, value) && (v !== null || comparePy(when, at) <= 0))) continue;
+      const same = said.filter(([v, when]) => deepEqual(v, value) && (v !== null || comparePy(when, at) <= 0));
+      if (!same.length) continue;
       const also = kept.get(target)?.get(key) ?? [];
-      if (also.some(([v]) => deepEqual(v, value))) continue;
+      const last = same.findLast(([, when]) => comparePy(when, at) <= 0)?.[1] ?? "";
+      const before = also.filter(([, when]) => comparePy(when, last) <= 0).slice(-1);
+      const later = also.filter(([, when]) => comparePy(when, last) > 0);
+      if ([...before, ...later].some(([v]) => deepEqual(v, value))) continue;
       out[key] = also.findLast(([, when]) => comparePy(when, at) <= 0)?.[0] ?? null;
     }
     return Object.fromEntries(Object.entries(out).filter(([, v]) => v !== null)) as JsonObject;
@@ -11440,7 +11479,7 @@ export async function createPreference(
     props.revision = prior.revision + 1;
     const said = factValues("preference", { ...props, properties: args.properties });
     const at = fromIso(props.created_at as string)!;
-    await recordEvidence(runner, ns, [pid], [], at, new Map([[pid, saying(said, at, true)]]));
+    await recordEvidence(runner, ns, [pid], [], at, new Map([[pid, saying(said, at, at)]]));
   }
   const ends = { value_entity: args.value_entity, profile_id: profileId, stance: args.stance };
   const written = await writePreferenceVersion(runner, ns, ends, props, false);
@@ -11499,6 +11538,12 @@ export async function updatePreference(
   const newAbout = cleared.has("about_entity") ? null : current.about_entity;
   const dated = args.event_time != null || cleared.has("event_time");
   const nowEdge = dated ? null : await validNow(runner, ns, current);
+  const removed = Object.fromEntries((args.remove_properties ?? []).map((k) => [k, null]));
+  const values = factValues("preference", {
+    strength: args.strength,
+    properties: { ...args.properties, ...removed },
+  });
+  for (const key of FACT_FIELDS.preference) if (cleared.has(key)) values[key] = null;
   if (
     current.is_current &&
     nowEdge === null &&
@@ -11507,6 +11552,7 @@ export async function updatePreference(
     deepEqual(newProps, current.properties) &&
     toIso(newEventTime) === toIso(current.event_time)
   ) {
+    await editHandFact(runner, ns, pid, values, toIso(now())!, toIso(current.created_at)!);
     return current;
   }
   const createdAt = now();
@@ -11551,13 +11597,8 @@ export async function updatePreference(
     });
   }
   const written = await writePreferenceVersion(runner, ns, current, props, current.is_current);
-  const removed = Object.fromEntries((args.remove_properties ?? []).map((k) => [k, null]));
-  const values = factValues("preference", {
-    strength: args.strength,
-    properties: { ...args.properties, ...removed },
-  });
-  for (const key of FACT_FIELDS.preference) if (cleared.has(key)) values[key] = null;
-  await editHandFact(runner, ns, pid, values, props.created_at as string);
+  const at = props.created_at as string;
+  await editHandFact(runner, ns, pid, values, at, at);
   return shown ?? written;
 }
 

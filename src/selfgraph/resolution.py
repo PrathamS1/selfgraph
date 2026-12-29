@@ -3074,7 +3074,8 @@ async def _part_retired(
     with any later ones that only continue them, and the survivor keeps the versions from the first later statement
     on, or a copy of the newest one when the later evidence wrote no version. A version is one the merge recorded when
     its revision and its creation time both match, since a relation deleted and stated again starts at revision 1
-    again. When none of them is still stored, nothing moves back. The record of a hand update goes back too.
+    again. When none of them is still stored, nothing moves back. The record of hand updates goes to both, and the
+    one that goes back keeps only those made before the versions that stay.
 
     @param runner (GraphPrimitives): graph runner.
     @param ns (str): namespace.
@@ -3115,6 +3116,9 @@ async def _part_retired(
     if cut is None and not out.stated:
         return out
     out.back, out.stay = (group, group[-1:]) if cut is None else (group[:cut], group[cut:])
+    out.stated += [row for row in out.carried if row["source_version"] == _ops.EDITED.source_version]
+    if cut is not None:
+        out.carried = _ops.edits_before(out.carried, group[cut]["props"]["created_at"])
     last, newest = out.back[-1], out.stay[-1]
     props = dict(last["props"])
     if not carried(last) and not props.get("invalidated_at"):

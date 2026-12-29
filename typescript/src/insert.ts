@@ -989,8 +989,8 @@ export class Insert {
       report(3);
       const stated = new Set([...preferences.map((p) => p.id), ...decisions.map((d) => d.id)]);
       await ops.writeHandFacts(tx, ns, byHand, stated);
-      const changed = new Set(preferences.filter((p) => p.created_at >= createdAt).map((p) => p.id));
-      const given = new Map([...values].map(([id, v]) => [id, ops.saying(v, createdAt, changed.has(id))]));
+      const since = new Map(preferences.map((p) => [p.id, p.created_at]));
+      const given = new Map([...values].map(([id, v]) => [id, ops.saying(v, createdAt, since.get(id))]));
       await ops.recordEvidence(tx, ns, stated, baseEvidence, createdAt, given);
 
       const merges =

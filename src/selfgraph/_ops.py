@@ -1243,7 +1243,7 @@ def stated_values(properties: Mapping[str, Any] | None = None, aliases: Iterable
 
 def _add_values(held: Mapping[str, Any], more: Mapping[str, Any]) -> dict[str, Any]:
     """Add one statement's values to those an evidence record holds, a later property value winning. The values of a
-    preference are all kept, oldest first, a repeated one only when stating it changed the preference.
+    preference are all kept, oldest first, a repeated one only when the preference was written since.
 
     @param held (Mapping[str, Any]): the values held.
     @param more (Mapping[str, Any]): the values added.
@@ -1254,7 +1254,7 @@ def _add_values(held: Mapping[str, Any], more: Mapping[str, Any]) -> dict[str, A
     said = dict(held.get("said", {}))
     for key, new in more.get("said", {}).items():
         old = said.get(key, [])
-        if more.get("changed") or not old or not _json_equal(old[-1][0], new[-1][0]):
+        if not old or old[-1][1] < more.get("since", "") or not _json_equal(old[-1][0], new[-1][0]):
             said[key] = [*old, *new]
     return {k: v for k, v in (("properties", properties), ("aliases", aliases), ("said", said)) if v}
 
@@ -1275,16 +1275,16 @@ def _fact_values(kind: str, fact: Mapping[str, Any]) -> dict[str, Any]:
     return {k: _whole_floats_as_ints(v) for k, v in {**own, **given}.items()}
 
 
-def _said(values: Mapping[str, Any], at: datetime, changed: bool) -> dict[str, Any]:
+def _said(values: Mapping[str, Any], at: datetime, since: datetime | None = None) -> dict[str, Any]:
     """Put a preference's values in the form its evidence record keeps, each a [value, time, merge ids] statement,
     the ids being those of the merges that rewrote an entity id.
 
     @param values (Mapping[str, Any]): the values, as _fact_values gives them.
     @param at (datetime): when they were stated.
-    @param changed (bool): stating them changed the stored fact.
+    @param since (datetime | None): when the stored fact was last written, this write included.
     @return (dict[str, Any]): the values for _add_values.
     """
-    return {"said": {k: [[v, to_iso(at), []]] for k, v in values.items()}, "changed": changed}
+    return {"said": {k: [[v, to_iso(at), []]] for k, v in values.items()}, "since": to_iso(since) or ""}
 
 
 def stated_facts(preferences: Iterable[PreferenceInput]) -> dict[str, dict[str, Any]]:
@@ -1322,7 +1322,7 @@ async def hand_facts(
         for edge in sorted(await _typed_edge_versions(runner, ns, tid, _is_preference_type), key=_revision):
             stored = {**edge["props"], "properties": _stored_json(edge["props"], "properties_json", {}, dict)}
             values = {**dict.fromkeys(said.get("said", {})), **_fact_values("preference", stored)}
-            said = _add_values(said, _said(values, _parse_iso(stored["created_at"]), False))
+            said = _add_values(said, _said(values, _parse_iso(stored["created_at"])))
         row = encode_evidence_props(ns=ns, id=_hand_id(tid), target_id=tid, evidence=HAND)
         records.append((row["id"], {**row, **_values_props(said), "created_at": to_iso(start)}))
     return records
@@ -1344,7 +1344,7 @@ async def write_hand_facts(
 
 
 async def edit_hand_fact(
-    runner: GraphPrimitives, ns: str, target: str, values: Mapping[str, Any], at: datetime
+    runner: GraphPrimitives, ns: str, target: str, values: Mapping[str, Any], at: datetime, since: datetime
 ) -> None:
     """Add a hand update to the values the record of a preference's hand write keeps, or to an EDITED record when
     only sources state it. One with no evidence needs neither, as its versions show what was written.
@@ -1354,6 +1354,7 @@ async def edit_hand_fact(
     @param target (str): the preference id.
     @param values (Mapping[str, Any]): the values set, as _fact_values gives them, None for one cleared.
     @param at (datetime): the update's timestamp.
+    @param since (datetime): when the target was last written, which an update that changes nothing is not.
     @return (None): nothing.
     """
     hand, edited = _hand_id(target), _hand_id(target, EDITED)
@@ -1364,7 +1365,7 @@ async def edit_hand_fact(
             return
         row = encode_evidence_props(ns=ns, id=edited, target_id=target, evidence=EDITED)
         row["created_at"] = to_iso(at)
-    values = _add_values(evidence_values(row), _said(values, at, True))
+    values = _add_values(evidence_values(row), _said(values, at, since))
     await runner.upsert_node(ns, L_EVIDENCE, row["id"], {**row, **_values_props(values)})
 
 
@@ -1408,6 +1409,25 @@ async def rename_stated_refs(
             changed.append((row["id"], {**row, **_values_props({**values, "said": kept})}))
     for batch in _batches(changed):
         await runner.upsert_nodes(ns, L_EVIDENCE, batch)
+
+
+def edits_before(rows: Iterable[dict[str, Any]], at: str) -> list[dict[str, Any]]:
+    """Take the values stated from some time on off the EDITED records among some evidence rows.
+
+    @param rows (Iterable[dict[str, Any]]): evidence rows.
+    @param at (str): the time.
+    @return (list[dict[str, Any]]): the rows, without an EDITED record that has no value left.
+    """
+    out = []
+    for row in rows:
+        if row["source_version"] == EDITED.source_version:
+            said = {k: [s for s in v if s[1] < at] for k, v in evidence_values(row).get("said", {}).items()}
+            if not any(said.values()):
+                continue
+            bare = {k: v for k, v in row.items() if k != "ref"}
+            row = {**bare, **_values_props({"said": {k: v for k, v in said.items() if v}})}
+        out.append(row)
+    return out
 
 
 async def join_said(runner: GraphPrimitives, ns: str, rows: list[tuple[str, dict]]) -> list[tuple[str, dict]]:
@@ -8817,10 +8837,13 @@ async def _unstate_facts(
         out = dict(held)
         for key, said in gone[target].items():
             value = held.get(key)
-            if not any(_json_equal(v, value) and (v is not None or when <= at) for v, when, _ in said):
+            given = [when for v, when, _ in said if _json_equal(v, value) and (v is not None or when <= at)]
+            if not given:
                 continue
             also = kept.get(target, {}).get(key, [])
-            if not any(_json_equal(v, value) for v, *_ in also):
+            last = max((when for when in given if when <= at), default="")
+            before = [v for v, when, _ in also if when <= last][-1:]
+            if not any(_json_equal(v, value) for v in [*before, *(v for v, when, _ in also if when > last)]):
                 out[key] = next((v for v, when, _ in reversed(also) if when <= at), None)
         return {k: v for k, v in out.items() if v is not None}
 
@@ -10382,7 +10405,7 @@ async def create_preference(
         _require_same_preference(pid, _preference_identity(prior), (subject_entity, stance, key, value_entity))
         props["revision"] = prior.revision + 1
         given = _fact_values("preference", {**props, "properties": properties})
-        await record_evidence(runner, ns, [pid], [], created_at, {pid: _said(given, created_at, True)})
+        await record_evidence(runner, ns, [pid], [], created_at, {pid: _said(given, created_at, created_at)})
     written = await _write_preference_version(runner, ns, profile_id, value_entity, stance, props, retire=False)
     written, found = await _settle_preference(runner, ns, written)
     if warnings is not None:
@@ -10440,6 +10463,9 @@ async def update_preference(
     new_about = None if "about_entity" in cleared else current.about_entity
     dated = event_time is not None or "event_time" in cleared
     now_edge = None if dated else await _valid_now(runner, ns, current)
+    edits = {**(properties or {}), **dict.fromkeys(remove_properties)}
+    values = _fact_values("preference", {"strength": strength, "properties": edits})
+    values.update({k: None for k in _FACT_FIELDS["preference"] if k in cleared})
     if (
         current.is_current
         and now_edge is None
@@ -10448,6 +10474,7 @@ async def update_preference(
         and _json_equal(new_props, current.properties)
         and to_iso(new_event_time) == to_iso(current.event_time)
     ):
+        await edit_hand_fact(runner, ns, pid, values, now(), current.created_at)
         return current
     created_at, shown = now(), None
     if now_edge is not None:
@@ -10492,10 +10519,7 @@ async def update_preference(
     written = await _write_preference_version(
         runner, ns, current.profile_id, current.value_entity, current.stance, props, retire=current.is_current
     )
-    edits = {**(properties or {}), **dict.fromkeys(remove_properties)}
-    values = _fact_values("preference", {"strength": strength, "properties": edits})
-    values.update({k: None for k in _FACT_FIELDS["preference"] if k in cleared})
-    await edit_hand_fact(runner, ns, pid, values, created_at)
+    await edit_hand_fact(runner, ns, pid, values, created_at, created_at)
     return shown or written
 
 

@@ -3414,7 +3414,7 @@ async function broughtBack(
 /**
  * Split a moved retired relation between what the merge carried and what was stated since.
  *
- * The evidence rows the merge tagged go back, and every other one stays. The versions the merge recorded go back with any later ones that only continue them, and the survivor keeps the versions from the first later statement on, or a copy of the newest one when the later evidence wrote no version. A version is one the merge recorded when its revision and its creation time both match, since a relation deleted and stated again starts at revision 1 again. When none of them is still stored, nothing moves back. The record of a hand update goes back too.
+ * The evidence rows the merge tagged go back, and every other one stays. The versions the merge recorded go back with any later ones that only continue them, and the survivor keeps the versions from the first later statement on, or a copy of the newest one when the later evidence wrote no version. A version is one the merge recorded when its revision and its creation time both match, since a relation deleted and stated again starts at revision 1 again. When none of them is still stored, nothing moves back. The record of hand updates goes to both, and the one that goes back keeps only those made before the versions that stay.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -3464,6 +3464,8 @@ async function partRetired(
   if (cut === -1 && !out.stated.length) return out;
   out.back = cut === -1 ? group : group.slice(0, cut);
   out.stay = cut === -1 ? group.slice(-1) : group.slice(cut);
+  out.stated.push(...out.carried.filter((row) => row.source_version === ops.EDITED.source_version));
+  if (cut !== -1) out.carried = ops.editsBefore(out.carried, group[cut]!.props.created_at as string);
   const last = out.back[out.back.length - 1]!;
   const newest = out.stay[out.stay.length - 1]!;
   const props: Props = { ...last.props };

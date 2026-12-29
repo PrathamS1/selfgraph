@@ -2401,9 +2401,9 @@ class SelfGraph:
 
             report(3)
             stated = {*(p.id for p in preferences), *(d.id for d in decisions)}
-            changed = {p.id for p in preferences if p.created_at >= created_at}
+            since = {p.id: p.created_at for p in preferences}
             await _ops.write_hand_facts(tx, ns, by_hand, stated)
-            given = {t: _ops._said(v, created_at, t in changed) for t, v in values.items()}
+            given = {t: _ops._said(v, created_at, since.get(t)) for t, v in values.items()}
             await _ops.record_evidence(tx, ns, stated, base_evidence, created_at, given)
 
             merges = []
