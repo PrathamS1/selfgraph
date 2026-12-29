@@ -3074,7 +3074,7 @@ async def _part_retired(
     with any later ones that only continue them, and the survivor keeps the versions from the first later statement
     on, or a copy of the newest one when the later evidence wrote no version. A version is one the merge recorded when
     its revision and its creation time both match, since a relation deleted and stated again starts at revision 1
-    again. When none of them is still stored, nothing moves back.
+    again. When none of them is still stored, nothing moves back. The record of a hand update goes back too.
 
     @param runner (GraphPrimitives): graph runner.
     @param ns (str): namespace.
@@ -3098,6 +3098,8 @@ async def _part_retired(
         statements = _ops.evidence_via(row)
         hit = [s for s in statements if merge_id in s.split()]
         rest = [s for s in statements if s not in hit]
+        if row["source_version"] == _ops.EDITED.source_version:
+            hit, rest = statements, []
         back = _ops._dedup_list(_ops.via_of(m for m in s.split() if m != merge_id) for s in hit)
         for kept, rows in ((back, out.carried), (rest, out.stated)):
             if kept:

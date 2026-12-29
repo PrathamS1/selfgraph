@@ -58,7 +58,10 @@ await forEachStore("erase of a shared preference (#1976)", (store) => {
     ["a 0.1, c 0.2, a 0.1, b theirs", [0.1, null, null]],
     ["a nothing, b note:SECRET-0, b theirs", NOTHING],
     ["hand mine, edit clear, b theirs", NOTHING],
-    ["a mine, edit 0.4, b theirs", MINE],
+    ["a mine, edit 0.4, b theirs", [0.4, "tool:pg", "mine"]],
+    ["a nothing, b 0.3, b 0.6, edit 0.3", [0.3, null, null]],
+    ["a mine, edit clear, b theirs", NOTHING],
+    ["a mine, edit 0.4, edit 0.5, a 0.6, b theirs", [0.6, "tool:pg", "mine"]],
     ["a note:mine, b note:", [null, null, "mine"]],
     ["a note:mine, c note:, b theirs", NOTHING],
     ["hand note:mine, edit note:, b theirs", NOTHING],
@@ -74,6 +77,16 @@ await forEachStore("erase of a shared preference (#1976)", (store) => {
     expect(kept).toBe(expected === THEIRS);
     const history = JSON.stringify(await g.preferences.versions(p.id));
     if (expected !== THEIRS) expect(history).not.toContain("SECRET");
+  });
+
+  it("does not keep a preference for a hand edit once its sources are erased", async () => {
+    const g = open();
+    for (const step of ["a mine", "edit 0.4", "b theirs"]) await write(g, step);
+    const [p] = (await g.preferences.list()).items;
+    await g.sources.erase("b");
+    expect((await g.preferences.get(p!.id))!.strength).toBe(0.4);
+    expect((await g.sources.erase("a")).erased).toContain(p!.id);
+    expect((await g.preferences.list()).items).toEqual([]);
   });
 
   it.each([

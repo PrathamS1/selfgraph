@@ -1053,12 +1053,14 @@ DIRECT = ""
 HAND = Evidence(source_id="", source_version=":manual")
 ENDED = Evidence(source_id="", source_version=":ended")
 KEPT = Evidence(source_id="", source_version=":kept")
+EDITED = Evidence(source_id="", source_version=":edited")
 
 
 def is_hand(row: Mapping[str, Any]) -> bool:
     """Whether a stored evidence row names no source: HAND for a target also written without one, ENDED once
-    relations.end ended what the hand write stated, which keeps the relation only until that end, or KEPT for an
-    entity that erase_source kept only because a fact references it, which nobody wrote by hand.
+    relations.end ended what the hand write stated, which keeps the relation only until that end, KEPT for an
+    entity that erase_source kept only because a fact references it, which nobody wrote by hand, or EDITED for the
+    values a hand update gave a preference that only sources state, which does not keep it once they are gone.
 
     HAND and ENDED are stored only on an entity or relation that has other evidence too: one with no evidence at all
     was written by hand. No read lists any of them, and they count as no source.
@@ -1066,7 +1068,7 @@ def is_hand(row: Mapping[str, Any]) -> bool:
     @param row (Mapping[str, Any]): the stored evidence row.
     @return (bool): True for a record that names no source.
     """
-    return row.get("source_version") in (HAND.source_version, ENDED.source_version, KEPT.source_version)
+    return row.get("source_version") in {record.source_version for record in (HAND, ENDED, KEPT, EDITED)}
 
 
 def hand_stands(row: Mapping[str, Any], at: datetime | None = None) -> bool:
@@ -1344,7 +1346,8 @@ async def write_hand_facts(
 async def edit_hand_fact(
     runner: GraphPrimitives, ns: str, target: str, values: Mapping[str, Any], at: datetime
 ) -> None:
-    """Add a hand update to the values the record of a preference's hand write keeps, when it has one.
+    """Add a hand update to the values the record of a preference's hand write keeps, or to an EDITED record when
+    only sources state it. One with no evidence needs neither, as its versions show what was written.
 
     @param runner (GraphPrimitives): graph runner.
     @param ns (str): namespace.
@@ -1353,9 +1356,16 @@ async def edit_hand_fact(
     @param at (datetime): the update's timestamp.
     @return (None): nothing.
     """
-    if row := await runner.get_node(ns, L_EVIDENCE, _hand_id(target)):
-        values = _add_values(evidence_values(row), _said(values, at, True))
-        await runner.upsert_node(ns, L_EVIDENCE, row["id"], {**row, **_values_props(values)})
+    hand, edited = _hand_id(target), _hand_id(target, EDITED)
+    rows = await _nodes_by_id(runner, ns, L_EVIDENCE, [hand, edited])
+    row = rows.get(hand) or rows.get(edited)
+    if row is None:
+        if not await runner.match_nodes(ns, L_EVIDENCE, equals={"target_id": target}, limit=1):
+            return
+        row = encode_evidence_props(ns=ns, id=edited, target_id=target, evidence=EDITED)
+        row["created_at"] = to_iso(at)
+    values = _add_values(evidence_values(row), _said(values, at, True))
+    await runner.upsert_node(ns, L_EVIDENCE, row["id"], {**row, **_values_props(values)})
 
 
 async def rename_stated_refs(
@@ -1676,7 +1686,7 @@ async def _plan_evidence(
     counts: dict[str, int] = {}
     added: dict[str, list[str]] = {}
     for evid, (target, ev, statements) in pending.items():
-        hand = ev in (HAND, ENDED, KEPT)
+        hand = ev in (HAND, ENDED, KEPT, EDITED)
         if hand and target not in new_targets:
             counts.setdefault(target, unread.get(target, 0) + len(sources_of.get(target, ())))
         if evid in stored:
@@ -1796,7 +1806,8 @@ async def list_evidence(
         target_id = _ids.canonical_entity_id(target_id)
     else:
         _ids._require_str(f"{kind} id", target_id, "id")
-    hidden = await _nodes_by_id(runner, ns, L_EVIDENCE, [_hand_id(target_id, record) for record in (HAND, ENDED, KEPT)])
+    records = (HAND, ENDED, KEPT, EDITED)
+    hidden = await _nodes_by_id(runner, ns, L_EVIDENCE, [_hand_id(target_id, record) for record in records])
     rows = await runner.match_nodes(
         ns, L_EVIDENCE, equals={"target_id": target_id}, skip=skip, limit=limit + len(hidden)
     )
@@ -8867,7 +8878,7 @@ async def erase_source(
     unrelated = (row for held_rows in support.values() for row in held_rows if row["source_id"] != source_id)
     others = [row for row in unrelated if row["source_version"] != KEPT.source_version]
     hand = await _written_by_hand(runner, ns, targets, support)
-    shared = {row["target_id"] for row in others} | hand
+    shared = {row["target_id"] for row in others if row["source_version"] != EDITED.source_version} | hand
     kinds: dict[str, list[str]] = {"relation": [], "preference": [], "decision": [], "entity": []}
     for target in targets:
         if target not in shared:
@@ -8896,7 +8907,7 @@ async def erase_source(
     told = [
         {**r, "sourced_from": to_iso(starts[t])} for r in others if (t := r["target_id"]) in starts and t not in hand
     ]
-    recorded = {row["target_id"]: row for row in others if is_hand(row)}
+    recorded = {row["target_id"]: row for row in others if row["source_version"] == HAND.source_version}
     for tid in sorted(hand):
         row = recorded.get(tid) or encode_evidence_props(ns=ns, id=_hand_id(tid), target_id=tid, evidence=HAND)
         told.append({**row, "created_at": to_iso(starts[tid])})
@@ -9190,6 +9201,7 @@ async def _written_by_hand(
     @return (set[str]): the ids written by hand.
     """
     starts = await _first_written(runner, ns, ids)
+    support = {tid: [r for r in support.get(tid, []) if r["source_version"] != EDITED.source_version] for tid in starts}
     versions = await _evidence_versions(runner, ns, [r for tid in starts for r in support.get(tid, [])])
     return {
         tid

@@ -1897,7 +1897,10 @@ def test_1976_erase_gives_back_what_the_other_writers_said_of_a_shared_preferenc
         ("a 0.1, c 0.2, a 0.1, b theirs", [0.1, None, None]),
         ("a nothing, b note:SECRET-0, b theirs", _NOTHING),
         ("hand mine, edit clear, b theirs", _NOTHING),
-        ("a mine, edit 0.4, b theirs", _MINE),
+        ("a mine, edit 0.4, b theirs", [0.4, *_MINE[1:]]),
+        ("a nothing, b 0.3, b 0.6, edit 0.3", [0.3, None, None]),
+        ("a mine, edit clear, b theirs", _NOTHING),
+        ("a mine, edit 0.4, edit 0.5, a 0.6, b theirs", [0.6, *_MINE[1:]]),
         ("a note:mine, b note:", [None, None, "mine"]),
         ("a note:mine, c note:, b theirs", _NOTHING),
         ("hand note:mine, edit note:, b theirs", _NOTHING),
@@ -1914,6 +1917,17 @@ def test_1976_erase_gives_back_what_the_other_writers_said_of_a_shared_preferenc
         assert kept == (expected is _THEIRS), steps
         history = "".join(v.model_dump_json() for v in run(g.preferences.versions(p.id)))
         assert expected is _THEIRS or "SECRET" not in history, steps
+
+
+def test_1976_a_hand_edit_does_not_keep_a_preference_whose_sources_are_erased():
+    g = fresh_graph("src")
+    for step in ("a mine", "edit 0.4", "b theirs"):
+        _write_preference(g, step)
+    [p] = run(g.preferences.list()).items
+    run(g.sources.erase("b"))
+    assert run(g.preferences.get(p.id)).strength == 0.4
+    assert p.id in run(g.sources.erase("a")).erased
+    assert run(g.preferences.list()).items == []
 
 
 def _move_entity(g, case):

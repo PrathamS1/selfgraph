@@ -927,11 +927,14 @@ export const HAND: Evidence = evidenceOf({ source_id: "", source_version: ":manu
 export const ENDED: Evidence = evidenceOf({ source_id: "", source_version: ":ended" });
 /** The mark of an entity that eraseSource kept only because a fact references it. */
 const KEPT: Evidence = evidenceOf({ source_id: "", source_version: ":kept" });
+/** The record of a hand update to a preference that only sources state. */
+export const EDITED: Evidence = evidenceOf({ source_id: "", source_version: ":edited" });
 
 /**
  * Whether a stored evidence row names no source: HAND for a target also written without one, ENDED once
- * relations.end ended what the hand write stated, which keeps the relation only until that end, or KEPT for an
- * entity that eraseSource kept only because a fact references it, which nobody wrote by hand.
+ * relations.end ended what the hand write stated, which keeps the relation only until that end, KEPT for an
+ * entity that eraseSource kept only because a fact references it, which nobody wrote by hand, or EDITED for the
+ * values a hand update gave a preference that only sources state, which does not keep it once they are gone.
  *
  * HAND and ENDED are stored only on an entity or relation that has other evidence too: one with no evidence at all
  * was written by hand. No read lists any of them, and they count as no source.
@@ -940,7 +943,7 @@ const KEPT: Evidence = evidenceOf({ source_id: "", source_version: ":kept" });
  * @return (boolean): true for a record that names no source.
  */
 export function isHand(row: { source_version?: unknown }): boolean {
-  return [HAND, ENDED, KEPT].some((record) => row.source_version === record.source_version);
+  return [HAND, ENDED, KEPT, EDITED].some((record) => row.source_version === record.source_version);
 }
 
 /**
@@ -1242,7 +1245,8 @@ export async function writeHandFacts(
 }
 
 /**
- * Add a hand update to the values the record of a preference's hand write keeps, when it has one.
+ * Add a hand update to the values the record of a preference's hand write keeps, or to an EDITED record when only
+ * sources state it. One with no evidence needs neither, as its versions show what was written.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -1252,8 +1256,14 @@ export async function writeHandFacts(
  * @return (Promise<void>): nothing.
  */
 async function editHandFact(runner: Runner, ns: string, target: string, values: JsonObject, at: string) {
-  const row = await runner.getNode(ns, L_EVIDENCE, handId(target));
-  if (row === null) return;
+  const [hand, edited] = [handId(target), handId(target, EDITED)];
+  const rows = await nodesById(runner, ns, L_EVIDENCE, [hand, edited]);
+  let row = rows.get(hand) ?? rows.get(edited);
+  if (row === undefined) {
+    const held = await runner.matchNodes(ns, L_EVIDENCE, { equals: { target_id: target }, limit: 1 });
+    if (!held.length) return;
+    row = { ...encodeEvidenceProps({ ns, id: edited, target_id: target, evidence: EDITED }), created_at: at };
+  }
   const said = addValues(evidenceValues(row), saying(values, at, true));
   await runner.upsertNode(ns, L_EVIDENCE, idOf(row), { ...row, ...valuesProps(said) });
 }
@@ -1755,7 +1765,7 @@ export async function listEvidence(
         runner,
         ns,
         L_EVIDENCE,
-        [HAND, ENDED, KEPT].map((record) => handId(targetId, record)),
+        [HAND, ENDED, KEPT, EDITED].map((record) => handId(targetId, record)),
       )
     ).keys(),
   ];
@@ -9657,7 +9667,8 @@ export async function eraseSource(
     .flat()
     .filter((row) => (row.source_id ?? null) !== sourceId && row.source_version !== KEPT.source_version);
   const hand = await writtenByHand(runner, ns, targets, support);
-  const shared = new Set([...hand, ...others.map((row) => row.target_id as string)]);
+  const backing = others.filter((row) => row.source_version !== EDITED.source_version);
+  const shared = new Set([...hand, ...backing.map((row) => row.target_id as string)]);
   const kinds = new Map<string, string[]>([
     ["relation", []],
     ["preference", []],
@@ -9701,7 +9712,8 @@ export async function eraseSource(
     if (start === undefined || hand.has(row.target_id as string)) return [];
     return [[idOf(row), { ...row, sourced_from: toIso(start)! }]];
   });
-  const recorded = new Map(others.filter(isHand).map((row) => [row.target_id as string, row]));
+  const byHand = others.filter((row) => row.source_version === HAND.source_version);
+  const recorded = new Map(byHand.map((row) => [row.target_id as string, row]));
   for (const tid of [...hand].sort(comparePy)) {
     const row = recorded.get(tid) ?? encodeEvidenceProps({ ns, id: handId(tid), target_id: tid, evidence: HAND });
     told.push([idOf(row), { ...row, created_at: toIso(starts.get(tid)!)! }]);
@@ -10081,7 +10093,7 @@ async function writtenByHand(
   );
   const hand = new Set<string>();
   for (const [tid, start] of starts) {
-    const rows = support.get(tid) ?? [];
+    const rows = (support.get(tid) ?? []).filter((r) => r.source_version !== EDITED.source_version);
     const stated = rows.some(
       (r) =>
         (r.sourced_from && knownBy(start, fromIso(r.sourced_from as string))) ||

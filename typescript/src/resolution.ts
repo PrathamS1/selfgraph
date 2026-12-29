@@ -3414,7 +3414,7 @@ async function broughtBack(
 /**
  * Split a moved retired relation between what the merge carried and what was stated since.
  *
- * The evidence rows the merge tagged go back, and every other one stays. The versions the merge recorded go back with any later ones that only continue them, and the survivor keeps the versions from the first later statement on, or a copy of the newest one when the later evidence wrote no version. A version is one the merge recorded when its revision and its creation time both match, since a relation deleted and stated again starts at revision 1 again. When none of them is still stored, nothing moves back.
+ * The evidence rows the merge tagged go back, and every other one stays. The versions the merge recorded go back with any later ones that only continue them, and the survivor keeps the versions from the first later statement on, or a copy of the newest one when the later evidence wrote no version. A version is one the merge recorded when its revision and its creation time both match, since a relation deleted and stated again starts at revision 1 again. When none of them is still stored, nothing moves back. The record of a hand update goes back too.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -3441,7 +3441,8 @@ async function partRetired(
   if (!held.size) return out;
   for (const row of await ops.nodesWhere(runner, ns, L_EVIDENCE, "target_id", [rw.id])) {
     const statements = ops.evidenceVia(row);
-    const hit = statements.filter((held) => held.split(" ").includes(mergeId));
+    const edited = row.source_version === ops.EDITED.source_version;
+    const hit = statements.filter((held) => edited || held.split(" ").includes(mergeId));
     const rest = statements.filter((held) => !hit.includes(held));
     const back = ops.dedupList(hit.map((held) => ops.viaOf(held.split(" ").filter((m) => m !== mergeId))));
     for (const [kept, rows] of [
