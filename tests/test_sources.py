@@ -18,6 +18,7 @@ from selfgraph import (
     Evidence,
     NotFoundError,
     Schema,
+    SelfGraph,
     ValidationError,
     _ops,
     decision_id,
@@ -2530,3 +2531,92 @@ def test_1976_erase_drops_the_merge_that_keeps_a_summary_of_a_decision():
     with pytest.raises(NotFoundError):
         run(g.entities.unmerge(merge.id))
     assert [(d.actor_entity, d.summary) for d in run(g.decisions.list()).items] == [("person:ann", None)]
+
+
+def test_1977_erase_takes_the_start_off_every_version():
+    g = fresh_graph("sources-1977-versions")
+    acme = relation_id(**WORKS)
+
+    def state(source, start, **properties):
+        facts = {"entities": PEOPLE[:2], "relations": [{**WORKS, "properties": properties}]}
+        run(g.insert.facts(facts, source_id=source, event_time=start))
+
+    state("cv", "2010-01-01")
+    state("bad", "2025-01-01")
+    state("hr", None, team="red")
+    run(g.sources.erase("bad"))
+    versions = run(g.relations.versions(acme))
+    assert {v.event_time.date().isoformat() for v in versions} == {"2010-01-01"}
+    assert [v.properties for v in versions if v.is_current] == [{"team": "red"}]
+
+
+def test_1977_erase_keeps_a_start_another_source_or_a_hand_write_gave():
+    for way, expected in (("source", "2025-01-01"), ("hand", "2010-01-01"), ("update", "2015-01-01"), ("none", None)):
+        g = fresh_graph(f"sources-1977-{way}")
+        acme = relation_id(**WORKS)
+        facts = {"entities": PEOPLE[:2], "relations": [WORKS]}
+        if way in ("hand", "update"):
+            run(g.entities.create("Ann", "Person"))
+            run(g.entities.create("Acme", "Company"))
+            run(g.relations.create(**WORKS, event_time="2010-01-01"))
+        else:
+            run(g.insert.facts(facts, source_id="cv"))
+        run(g.insert.facts(facts, source_id="bad", event_time="2025-01-01"))
+        if way == "source":
+            run(g.insert.facts(facts, source_id="hr", event_time="2025-01-01"))
+        if way == "update":
+            run(g.relations.update(acme, event_time="2015-01-01"))
+        run(g.sources.erase("bad"))
+        start = run(g.relations.get(acme)).event_time
+        assert (start and start.date().isoformat()) == expected, way
+    held = []
+    for fresh in (False, True):
+        g = fresh_graph("sources-1977-client", schema=WORKS_AT_SPEC, contradiction="supersede")
+        for source, company, start in (("b", PEOPLE[2], 2008), ("a", PEOPLE[1], 2019), ("x", PEOPLE[1], 2013)):
+            works = {**WORKS, "to_entity": f"company:{company['name'].lower()}"}
+            facts = {"entities": [PEOPLE[0], company], "relations": [works]}
+            run(g.insert.facts(facts, source_id=source, event_time=f"{start}-01-01"))
+        run((SelfGraph(store=g.store, namespace=g.namespace) if fresh else g).sources.erase("x"))
+        held.append([r.to_entity for r in run(g.relations.list(as_of="2015-06-01")).items])
+    assert held == [["company:acme"]] * 2
+
+
+def test_1977_erase_dates_a_relation_as_if_the_source_was_never_inserted():
+    for steps, erase, expected in (
+        ("cv 2010, bad 2020, bad 2025", "bad", (2010, True)),
+        ("cv 2010, bad 2025, hr 2025", "bad", (2025, True)),
+        ("cv 2020, bad 2020, hr 2025, bad 2020", "bad", (2025, True)),
+        ("cv 2010, bad 2013, hr 2013, cv 2010, bad 2013, hr 2013", "bad", (2013, True)),
+        ("hand 2010, hr 2018, bad 2010, update 2010", "bad", (2010, True)),
+        ("cv 2010, bad 2020, update 2020", "bad", (2020, True)),
+        ("cv 2010, bad 2020, update 2020, bad 2022", "bad", (2020, True)),
+        ("cv 2010, bad 2020, update 2021", "bad", (2021, True)),
+        ("cv 2010, bad 2020, @hr 2020", "bad", (2020, True)),
+        ("cv 2010, @bad 2025", "bad", (2010, True)),
+        ("cv 2010, bad 2020, @bad 2025", "bad", (2010, True)),
+        ("hand 2010, @bad 2025", "bad", (2010, True)),
+    ):
+        g = fresh_graph("sources-1977-steps")
+        acme, facts = relation_id(**WORKS), {"entities": PEOPLE[:2], "relations": [WORKS]}
+        for step in steps.split(", "):
+            who, year = step.split()
+            at = f"{year}-01-01"
+            if who == "update":
+                run(g.relations.update(acme, event_time=at))
+            elif who[0] == "@":
+                run(g.insert.facts({"entities": PEOPLE[:2]}, source_id=who[1:]))
+                run(g.relations.update(acme, event_time=at, evidence=[{"source_id": who[1:]}]))
+            elif who == "hand":
+                run(g.entities.create("Ann", "Person"))
+                run(g.entities.create("Acme", "Company"))
+                run(g.relations.create(**WORKS, event_time=at))
+            else:
+                run(g.insert.facts(facts, source_id=who, event_time=at))
+        for source in erase.split():
+            run(g.sources.erase(source))
+        newest = run(g.relations.versions(acme, newest_first=True))[0]
+        start = newest.event_time and newest.event_time.year
+        assert (start, newest.is_current) == expected, (steps, erase)
+        if steps.startswith("cv") and "hr" not in steps:
+            run(g.sources.erase("cv"))
+            assert run(g.relations.get(acme)) is None, (steps, erase)
