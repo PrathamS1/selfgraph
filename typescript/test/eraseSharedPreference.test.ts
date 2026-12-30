@@ -23,8 +23,13 @@ const stating = (values: Given) => {
   };
 };
 
-/** Run one step: who writes (a source id, hand, or edit for an update by hand) and what. */
+/** Run one step: who writes (a source id, hand, or edit for an update by hand) and what, or retire or create it. */
 async function write(g: SelfGraph, step: string): Promise<void> {
+  if (step === "retire" || step === "create") {
+    const stance = step === "retire" ? "disinterest" : "preference";
+    await g.preferences.create("person:ann", "db", "tool:redis", { stance });
+    return;
+  }
   const [who, what] = step.split(" ") as [string, string];
   const [strength, about_entity, note] = NAMED[what] ?? NOTHING;
   let values: Given = { strength: Number(what) };
@@ -68,6 +73,8 @@ await forEachStore("erase of a shared preference (#1976)", (store) => {
     ["a note:mine, b note:", [null, null, "mine"]],
     ["a note:mine, c note:, b theirs", NOTHING],
     ["hand note:mine, edit note:, b theirs", NOTHING],
+    ["a mine, retire, create, b theirs", NOTHING],
+    ["a nothing, b 0.30000000000000004", NOTHING],
   ])("%s", async (steps, expected) => {
     const g = open();
     for (const step of steps.split(", ")) await write(g, step);
@@ -117,6 +124,23 @@ await forEachStore("erase of a shared preference (#1976)", (store) => {
     await g.sources.erase("c");
     const newest = async (id: string) => (await g.preferences.versions(id, { newest_first: true }))[0]!.strength;
     expect([await newest(survivor), await newest(old)]).toEqual([0.4, 0.15]);
+  });
+
+  it.each<[string[]]>([[[]], [["Kv"]]])("takes an entity a merge gave back, each source naming %j", async (known) => {
+    const g = open();
+    await g.entities.create("Store", "Tool");
+    for (const [source_id, about_entity] of Object.entries({ a: null, b: "tool:kv", c: "tool:pg" })) {
+      const facts = stating({ about_entity });
+      const entities = [...known.map((name) => ({ type: "Tool", name })), ...facts.entities];
+      await g.insert.facts({ ...facts, entities }, { source_id });
+    }
+    await g.entities.merge("tool:store", "tool:kv");
+    const about: Array<string | null> = [];
+    for (const source of ["c", "b"]) {
+      await g.sources.erase(source);
+      about.push((await g.preferences.list()).items[0]!.about_entity);
+    }
+    expect(about).toEqual(["tool:store", null]);
   });
 
   it.each([

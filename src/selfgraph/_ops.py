@@ -1275,6 +1275,17 @@ def _fact_values(kind: str, fact: Mapping[str, Any]) -> dict[str, Any]:
     return {k: _whole_floats_as_ints(v) for k, v in {**own, **given}.items()}
 
 
+def _same_value(key: str, left: Any, right: Any) -> bool:
+    """Compare two values of a preference's field or property, a strength as _same_strength does.
+
+    @param key (str): the key, as _fact_values gives it.
+    @param left (Any): the first value.
+    @param right (Any): the second value.
+    @return (bool): whether they are the same value.
+    """
+    return _same_strength(left, right) if key == "strength" else _json_equal(left, right)
+
+
 def _said(values: Mapping[str, Any], at: datetime, since: datetime | None = None) -> dict[str, Any]:
     """Put a preference's values in the form its evidence record keeps, each a [value, time, merge ids] statement,
     the ids being those of the merges that rewrote an entity id.
@@ -8645,13 +8656,17 @@ async def _entities_held(
     return held.union(wanted.intersection(refs.values()))
 
 
-async def _drop_merges(runner: GraphPrimitives, ns: str, merges: list[str], skip: set[str]) -> None:
+async def _drop_merges(
+    runner: GraphPrimitives, ns: str, merges: list[str], skip: set[str], targets: Collection[str]
+) -> None:
     """Delete merge records with their entries, so none can be undone, and take their ids off the evidence they moved.
+    Evidence that names an absorbed entity names its survivor instead, as no record leads there any more.
 
     @param runner (GraphPrimitives): graph runner.
     @param ns (str): namespace.
     @param merges (list[str]): the merge record ids.
     @param skip (set[str]): evidence ids about to be deleted, left as they are.
+    @param targets (Collection[str]): the preferences to check for an absorbed entity named before another one.
     @return (None): nothing.
     """
     records, entries = await _reads(
@@ -8660,15 +8675,20 @@ async def _drop_merges(runner: GraphPrimitives, ns: str, merges: list[str], skip
         lambda: _nodes_where(runner, ns, L_MERGE_ENTRY, "merge_id", merges),
     )
     moved = [_stored_json(row, "value_json", {}, dict) for row in entries if row.get("kind") == "rewrite"]
-    targets = _dedup_list([*(row["survivor_id"] for row in records.values()), *(rw["id"] for rw in moved)])
+    backed = _dedup_list([*(row["survivor_id"] for row in records.values()), *(rw["id"] for rw in moved)])
     doomed, changed = set(merges), []
-    for row in await _nodes_where(runner, ns, L_EVIDENCE, "target_id", targets):
+    for row in await _nodes_where(runner, ns, L_EVIDENCE, "target_id", backed):
         via = evidence_via(row)
         kept = _dedup_list(via_of(m for m in entry.split() if m not in doomed) for entry in via)
         if row["id"] not in skip and kept != via:
             changed.append((row["id"], {**row, "via": kept}))
     for batch in _batches(changed):
         await runner.upsert_nodes(ns, L_EVIDENCE, batch)
+    live = sorted((r for r in records.values() if not r.get("reverted_at")), key=lambda r: (r["created_at"], r["id"]))
+    stored = await _nodes_by_id(runner, ns, L_ENTITY, sorted({row["absorbed_id"] for row in live}))
+    for row in live:
+        if row["absorbed_id"] not in stored:
+            await rename_stated_refs(runner, ns, targets, {row["absorbed_id"]: row["survivor_id"]})
     for batch in _batches([row["id"] for row in entries]):
         await runner.delete_nodes(ns, L_MERGE_ENTRY, batch)
     for batch in _batches(list(records)):
@@ -8821,7 +8841,7 @@ async def _unstate_facts(
         return out
 
     gone, kept = statements(erased), statements(others)
-    refs = [(kept[t], k) for t in gone if t in kept for k in _REF_FIELDS if k in kept[t]]
+    refs = [(held[t], k) for held in (gone, kept) for t in gone if t in held for k in _REF_FIELDS if k in held[t]]
     now_at = await _merged_into(runner, ns, {ref for keys, k in refs for ref, *_ in keys[k] if ref is not None})
     for keys, k in refs:
         keys[k] = [[ref and now_at[ref], at, via] for ref, at, via in keys[k] if ref is None or ref in now_at]
@@ -8837,13 +8857,15 @@ async def _unstate_facts(
         out = dict(held)
         for key, said in gone[target].items():
             value = held.get(key)
-            given = [when for v, when, _ in said if _json_equal(v, value) and (v is not None or when <= at)]
+            value = now_at.get(value, value) if key in _REF_FIELDS else value
+            same = partial(_same_value, key, value)
+            given = [when for v, when, _ in said if same(v) and (v is not None or when <= at)]
             if not given:
                 continue
             also = kept.get(target, {}).get(key, [])
             last = max((when for when in given if when <= at), default="")
             before = [v for v, when, _ in also if when <= last][-1:]
-            if not any(_json_equal(v, value) for v in [*before, *(v for v, when, _ in also if when > last)]):
+            if not any(map(same, [*before, *(v for v, when, _ in also if when > last)])):
                 out[key] = next((v for v, when, _ in reversed(also) if when <= at), None)
         return {k: v for k, v in out.items() if v is not None}
 
@@ -8963,7 +8985,7 @@ async def erase_source(
             counts[key] += result[key]
         counts["warnings"] += result.get("warnings", [])
     await _unstate(runner, ns, rows, others, shared.union(held))
-    await _drop_merges(runner, ns, merges, set(evidence))
+    await _drop_merges(runner, ns, merges, set(evidence), shared)
     for label, ids in ((L_EVIDENCE, evidence), (L_CHUNK, [e["to_id"] for e in chunks]), (L_SOURCE_VERSION, versions)):
         for batch in _batches(ids):
             await runner.delete_nodes(ns, label, batch)
@@ -10404,7 +10426,8 @@ async def create_preference(
         prior = _preference_of(latest)
         _require_same_preference(pid, _preference_identity(prior), (subject_entity, stance, key, value_entity))
         props["revision"] = prior.revision + 1
-        given = _fact_values("preference", {**props, "properties": properties})
+        cleared = dict.fromkeys(_fact_values("preference", prior.model_dump()))
+        given = {**cleared, **_fact_values("preference", {**props, "properties": properties})}
         await record_evidence(runner, ns, [pid], [], created_at, {pid: _said(given, created_at, created_at)})
     written = await _write_preference_version(runner, ns, profile_id, value_entity, stance, props, retire=False)
     written, found = await _settle_preference(runner, ns, written)

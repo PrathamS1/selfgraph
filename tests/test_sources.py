@@ -1859,12 +1859,16 @@ def _shared_preference(values):
 
 def _write_preference(g, step):
     """Run one step: who writes (a source id, hand, or edit for an update by hand) and what (nothing, mine, theirs, a
-    strength, clear, or note:<value>, empty to remove it).
+    strength, clear, or note:<value>, empty to remove it), or retire it with the opposite stance, or create it again.
 
     @param g (SyncSelfGraph): the graph.
     @param step (str): the step.
     @return (None): nothing.
     """
+    if step in ("retire", "create"):
+        stance = "disinterest" if step == "retire" else "preference"
+        run(g.preferences.create("person:ann", "db", "tool:redis", stance=stance))
+        return
     who, _, what = step.partition(" ")
     values = {}
     if what in ("nothing", "mine", "theirs"):
@@ -1907,6 +1911,8 @@ def test_1976_erase_gives_back_what_the_other_writers_said_of_a_shared_preferenc
         ("a note:mine, b note:", [None, None, "mine"]),
         ("a note:mine, c note:, b theirs", _NOTHING),
         ("hand note:mine, edit note:, b theirs", _NOTHING),
+        ("a mine, retire, create, b theirs", _NOTHING),
+        ("a nothing, b 0.30000000000000004", _NOTHING),
     ):
         g = fresh_graph("src")
         for step in steps.split(", "):
@@ -1998,3 +2004,16 @@ def test_1976_erase_gives_back_the_entity_another_source_named_through_a_merge_a
             history = run(g.preferences.versions(preference_id("person:ann", "preference", "db", value)))
             assert history[0].about_entity == expected, (case, named, retired)
             assert not {"tool:kv", "system:kv"} & {v.about_entity for v in history}, (case, named, retired)
+
+
+@pytest.mark.parametrize("known", [[], [{"type": "Tool", "name": "Kv"}]])
+def test_1976_erase_takes_an_entity_it_gave_back_through_a_merge(known):
+    g = fresh_graph("src")
+    run(g.entities.create("Store", "Tool"))
+    for source, about in (("a", None), ("b", "tool:kv"), ("c", "tool:pg")):
+        facts = _shared_preference({"about_entity": about})
+        run(g.insert.facts({**facts, "entities": [*known, *facts["entities"]]}, source_id=source))
+    run(g.entities.merge("tool:store", "tool:kv"))
+    for source, expected in (("c", "tool:store"), ("b", None)):
+        run(g.sources.erase(source))
+        assert [p.about_entity for p in run(g.preferences.list()).items] == [expected]

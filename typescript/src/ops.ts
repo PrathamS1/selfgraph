@@ -1163,6 +1163,18 @@ function factValues(kind: FactKind, fact: object): JsonObject {
 }
 
 /**
+ * Compare two values of a preference's field or property, a strength as sameStrength does.
+ *
+ * @param key (string): the key, as factValues gives it.
+ * @param left (unknown): the first value.
+ * @param right (unknown): the second value.
+ * @return (boolean): whether they are the same value.
+ */
+function sameValue(key: string, left: unknown, right: unknown): boolean {
+  return key === "strength" ? sameStrength(left as number | null, right as number | null) : deepEqual(left, right);
+}
+
+/**
  * Put a preference's values in the form its evidence record keeps.
  *
  * @param values (JsonObject): the values, as factValues gives them.
@@ -9410,11 +9422,13 @@ async function entitiesHeld(
 
 /**
  * Delete merge records with their entries, so none can be undone, and take their ids off the evidence they moved.
+ * Evidence that names an absorbed entity names its survivor instead, as no record leads there any more.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param merges (readonly string[]): the merge record ids.
  * @param skip (ReadonlySet<string>): evidence ids about to be deleted, left as they are.
+ * @param named (ReadonlySet<string>): the preferences to check for an absorbed entity named before another one.
  * @return (void): nothing.
  */
 async function dropMerges(
@@ -9422,6 +9436,7 @@ async function dropMerges(
   ns: string,
   merges: readonly string[],
   skip: ReadonlySet<string>,
+  named: ReadonlySet<string>,
 ): Promise<void> {
   const [records, entries] = await independentReads(
     runner,
@@ -9445,6 +9460,15 @@ async function dropMerges(
     }
   }
   for (const batch of batches(changed)) await runner.upsertNodes(ns, L_EVIDENCE, batch);
+  const live = [...records.values()].filter((row) => !row.reverted_at);
+  const absorbed = dedupList(live.map((row) => row.absorbed_id as string));
+  const stored = await nodesById(runner, ns, L_ENTITY, absorbed.sort(comparePy));
+  const madeAt = (row: Props): string => row.created_at as string;
+  live.sort((a, b) => comparePy(madeAt(a), madeAt(b)) || comparePy(idOf(a), idOf(b)));
+  for (const { absorbed_id, survivor_id } of live) {
+    if (stored.has(absorbed_id as string)) continue;
+    await renameStatedRefs(runner, ns, named, new Map([[absorbed_id as string, survivor_id as string]]));
+  }
   for (const batch of batches(entries.map(idOf))) await runner.deleteNodes(ns, L_MERGE_ENTRY, batch);
   for (const batch of batches([...records.keys()])) await runner.deleteNodes(ns, L_MERGE, batch);
 }
@@ -9619,10 +9643,11 @@ async function unstateFacts(
     return out;
   };
   const [gone, kept] = [statements(erased), statements(others)];
-  const refs = [...gone.keys()].flatMap((t) => {
-    const keys = kept.get(t);
-    return keys === undefined ? [] : REF_FIELDS.filter((k) => keys.has(k)).map((k) => [keys, k] as const);
-  });
+  const refs = [...gone.keys()].flatMap((t) =>
+    [gone.get(t), kept.get(t)].flatMap((keys) =>
+      keys === undefined ? [] : REF_FIELDS.filter((k) => keys.has(k)).map((k) => [keys, k] as const),
+    ),
+  );
   const named = refs.flatMap(([keys, k]) => keys.get(k)!.flatMap(([ref]) => (ref === null ? [] : [ref as string])));
   const nowAt = await mergedInto(runner, ns, named);
   for (const [keys, k] of refs) {
@@ -9635,14 +9660,15 @@ async function unstateFacts(
   const left = (target: string, held: JsonObject, at: string): JsonObject => {
     const out: Props = { ...held };
     for (const [key, said] of gone.get(target)!) {
-      const value = held[key] ?? null;
-      const same = said.filter(([v, when]) => deepEqual(v, value) && (v !== null || comparePy(when, at) <= 0));
+      const stored = held[key] ?? null;
+      const value = REF_FIELDS.includes(key) ? (nowAt.get(stored as string) ?? stored) : stored;
+      const same = said.filter(([v, when]) => sameValue(key, v, value) && (v !== null || comparePy(when, at) <= 0));
       if (!same.length) continue;
       const also = kept.get(target)?.get(key) ?? [];
       const last = same.findLast(([, when]) => comparePy(when, at) <= 0)?.[1] ?? "";
       const before = also.filter(([, when]) => comparePy(when, last) <= 0).slice(-1);
       const later = also.filter(([, when]) => comparePy(when, last) > 0);
-      if ([...before, ...later].some(([v]) => deepEqual(v, value))) continue;
+      if ([...before, ...later].some(([v]) => sameValue(key, v, value))) continue;
       out[key] = also.findLast(([, when]) => comparePy(when, at) <= 0)?.[0] ?? null;
     }
     return Object.fromEntries(Object.entries(out).filter(([, v]) => v !== null)) as JsonObject;
@@ -9807,7 +9833,7 @@ export async function eraseSource(
     counts.warnings.push(...result.warnings);
   }
   await unstate(runner, ns, rows, others, new Set([...shared, ...held]));
-  await dropMerges(runner, ns, merges, new Set(evidence));
+  await dropMerges(runner, ns, merges, new Set(evidence), shared);
   const doomed: Array<[string, string[]]> = [
     [L_EVIDENCE, evidence],
     [L_CHUNK, chunks.map((edge) => edge.to_id)],
@@ -11477,7 +11503,9 @@ export async function createPreference(
     const given = preferenceIdentity({ ...prior, subject_entity, stance, key, value_entity });
     requireSamePreference(pid, preferenceIdentity(prior), given);
     props.revision = prior.revision + 1;
-    const said = factValues("preference", { ...props, properties: args.properties });
+    const cleared = Object.keys(factValues("preference", prior)).map((k) => [k, null] as const);
+    const stating = factValues("preference", { ...props, properties: args.properties });
+    const said = { ...Object.fromEntries(cleared), ...stating };
     const at = fromIso(props.created_at as string)!;
     await recordEvidence(runner, ns, [pid], [], at, new Map([[pid, saying(said, at, at)]]));
   }
