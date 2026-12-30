@@ -9591,18 +9591,22 @@ async function unstate(
  */
 async function mergedInto(runner: Runner, ns: string, eids: readonly string[]): Promise<Map<string, string>> {
   const found = new Map(eids.map((eid) => [eid, eid]));
-  const seen = new Set<string>();
+  const seen = new Map(eids.map((eid) => [eid, new Set([eid])]));
   const sorted = (ids: Iterable<string>) => [...new Set(ids)].sort(comparePy);
   for (let pending = [...found]; pending.length; ) {
     const held = await nodesById(runner, ns, L_ENTITY, sorted(pending.map(([, to]) => to)));
-    pending = pending.filter(([, to]) => !held.has(to) && !seen.has(to));
-    for (const [, to] of pending) seen.add(to);
+    pending = pending.filter(([, to]) => !held.has(to));
     const rows = await nodesWhere(runner, ns, L_MERGE, "absorbed_id", sorted(pending.map(([, to]) => to)));
     const live = rows.filter((row) => !row.reverted_at);
     live.sort((a, b) => comparePy(a.created_at as string, b.created_at as string));
     const into = new Map(live.map((row) => [row.absorbed_id as string, row.survivor_id as string]));
-    pending = pending.flatMap(([eid, to]) => (into.has(to) ? [[eid, into.get(to)!] as [string, string]] : []));
-    for (const [eid, to] of pending) found.set(eid, to);
+    pending = pending
+      .flatMap(([eid, to]) => (into.has(to) ? [[eid, into.get(to)!] as [string, string]] : []))
+      .filter(([eid, to]) => !seen.get(eid)!.has(to));
+    for (const [eid, to] of pending) {
+      seen.get(eid)!.add(to);
+      found.set(eid, to);
+    }
   }
   const stored = await nodesById(runner, ns, L_ENTITY, sorted(found.values()));
   return new Map([...found].filter(([, to]) => stored.has(to)));

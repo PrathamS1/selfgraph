@@ -143,6 +143,20 @@ await forEachStore("erase of a shared preference (#1976)", (store) => {
     expect(about).toEqual(["tool:store", null]);
   });
 
+  it("gives back an entity through two merges", async () => {
+    const g = open();
+    await g.entities.create("Store", "Tool");
+    for (const [source_id, about_entity] of Object.entries({ a: "tool:kv", b: "tool:pg", c: "tool:db" })) {
+      await g.insert.facts(stating({ about_entity }), { source_id });
+    }
+    await g.entities.merge("tool:pg", "tool:kv");
+    await g.entities.merge("tool:store", "tool:pg");
+    for (const source of ["c", "b"]) {
+      await g.sources.erase(source);
+      expect((await g.preferences.list()).items.map((p) => p.about_entity)).toEqual(["tool:store"]);
+    }
+  });
+
   it.each([
     [false, null],
     [true, "tool:pg"],

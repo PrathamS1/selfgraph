@@ -2031,3 +2031,15 @@ def test_1976_erase_takes_a_deleted_entity_off_the_history_of_a_preference():
         history = run(g.preferences.versions(preference_id("person:ann", "preference", "db", "tool:redis")))
         named = [v.about_entity for v in history]
         assert "tool:kv" not in named and named[0] == expected, retired
+
+
+def test_1976_erase_gives_back_an_entity_through_two_merges():
+    g = fresh_graph("src")
+    run(g.entities.create("Store", "Tool"))
+    for source, about in (("a", "tool:kv"), ("b", "tool:pg"), ("c", "tool:db")):
+        run(g.insert.facts(_shared_preference({"about_entity": about}), source_id=source))
+    run(g.entities.merge("tool:pg", "tool:kv"))
+    run(g.entities.merge("tool:store", "tool:pg"))
+    for source in ("c", "b"):
+        run(g.sources.erase(source))
+        assert [p.about_entity for p in run(g.preferences.list()).items] == ["tool:store"], source

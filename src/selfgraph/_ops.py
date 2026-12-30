@@ -8796,15 +8796,16 @@ async def _merged_into(runner: GraphPrimitives, ns: str, eids: Iterable[str]) ->
     @return (dict[str, str]): each id to the stored entity's, an id of no stored entity left out.
     """
     found = {eid: eid for eid in eids}
-    pending, seen = dict(found), set()
+    pending, seen = dict(found), {eid: {eid} for eid in found}
     while pending:
         stored = await _nodes_by_id(runner, ns, L_ENTITY, sorted(set(pending.values())))
-        pending = {eid: to for eid, to in pending.items() if to not in stored and to not in seen}
-        seen.update(pending.values())
+        pending = {eid: to for eid, to in pending.items() if to not in stored}
         rows = await _nodes_where(runner, ns, L_MERGE, "absorbed_id", sorted(set(pending.values())))
         rows = sorted((r for r in rows if not r.get("reverted_at")), key=lambda r: r["created_at"])
         into = {r["absorbed_id"]: r["survivor_id"] for r in rows}
-        pending = {eid: into[to] for eid, to in pending.items() if to in into}
+        pending = {eid: into[to] for eid, to in pending.items() if to in into and into[to] not in seen[eid]}
+        for eid, to in pending.items():
+            seen[eid].add(to)
         found.update(pending)
     stored = await _nodes_by_id(runner, ns, L_ENTITY, sorted(set(found.values())))
     return {eid: to for eid, to in found.items() if to in stored}
