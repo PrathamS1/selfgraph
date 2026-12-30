@@ -143,6 +143,24 @@ await forEachStore("erase of a shared preference (#1976)", (store) => {
     expect(about).toEqual(["tool:store", null]);
   });
 
+  it.each(["person:anne", "topic:chai"])("takes a value off preferences joined by merging %s", async (joined) => {
+    const g = open();
+    for (const name of ["Ann", "Anne"]) await g.entities.create(name, "Person");
+    for (const name of ["Tea", "Chai"]) await g.entities.create(name, "Topic");
+    const tea = { subject_entity: "person:ann", key: "drink", value_entity: "topic:tea" };
+    const bySubject = joined === "person:anne";
+    const other = { ...tea, [bySubject ? "subject_entity" : "value_entity"]: joined };
+    const [noted, bare] = bySubject ? [other, tea] : [tea, other];
+    const secret = { ...noted, properties: { note: "SECRET" }, strength: 0.4 };
+    await g.insert.facts({ preferences: [noted] }, { source_id: "a" });
+    await g.insert.facts({ preferences: [secret] }, { source_id: "b" });
+    await g.insert.facts({ preferences: [bare] }, { source_id: bySubject ? "c" : "b" });
+    const { merges } = await g.entities.merge(bySubject ? "person:ann" : "topic:tea", joined);
+    await g.sources.erase("b");
+    if (bySubject) await expect(g.entities.unmerge(merges[0]!.id)).rejects.toThrow(/does not exist/);
+    expect((await g.preferences.list()).items.map((p) => [p.strength, p.properties])).toEqual([[null, {}]]);
+  });
+
   it("gives back an entity through two merges", async () => {
     const g = open();
     await g.entities.create("Store", "Tool");

@@ -1449,13 +1449,14 @@ async def join_said(runner: GraphPrimitives, ns: str, rows: list[tuple[str, dict
     @param rows (list[tuple[str, dict]]): the evidence ids and properties to write.
     @return (list[tuple[str, dict]]): the same rows with both sets of values.
     """
-    said = {evid: s for evid, row in rows if (s := evidence_values(row).get("said"))}
-    stored = await _nodes_by_id(runner, ns, L_EVIDENCE, list(said))
+    facts = [evid for evid, row in rows if lower(row["target_id"].partition(":")[0]) in _FACT_FIELDS]
+    stored = await _nodes_by_id(runner, ns, L_EVIDENCE, facts)
     out = []
     for evid, row in rows:
         had = evidence_values(stored.get(evid, {})).get("said", {})
         if had:
-            both = {k: [*had.get(k, []), *said[evid].get(k, [])] for k in {**had, **said[evid]}}
+            said = evidence_values(row).get("said", {})
+            both = {k: [*had.get(k, []), *said.get(k, [])] for k in {**had, **said}}
             both = {
                 k: sorted((s for i, s in enumerate(v) if s not in v[:i]), key=lambda s: s[1]) for k, v in both.items()
             }
@@ -8811,6 +8812,63 @@ async def _merged_into(runner: GraphPrimitives, ns: str, eids: Iterable[str]) ->
     return {eid: to for eid, to in found.items() if to in stored}
 
 
+async def _merges_keeping(runner: GraphPrimitives, ns: str, erased: list[dict], others: list[dict]) -> list[str]:
+    """Find the merges whose record keeps a value that only an erased source stated of a preference it rewrote.
+
+    @param runner (GraphPrimitives): graph runner.
+    @param ns (str): namespace.
+    @param erased (list[dict]): the erased source's evidence rows.
+    @param others (list[dict]): the other evidence rows of the targets it backs.
+    @return (list[str]): the merge ids.
+    """
+    gone: dict[str, dict[str, list[Any]]] = {}
+    kept: dict[str, dict[str, list[Any]]] = {}
+    for held, rows in ((gone, erased), (kept, others)):
+        for row in rows:
+            for key, said in evidence_values(row).get("said", {}).items():
+                values = held.setdefault(row["target_id"], {}).setdefault(key, [])
+                values.extend(v for v, *_ in said if v is not None)
+    if not gone:
+        return []
+    fetch = partial(runner.match_nodes, ns, L_MERGE_ENTRY, equals={"kind": "rewrite"})
+    entries = [(row["merge_id"], _stored_json(row, "value_json", {}, dict)) for row in await _paged(fetch, page=_BATCH)]
+    facts = [(merge, rw) for merge, rw in entries if rw["kind"] in _FACT_FIELDS]
+    became: dict[str, set[str]] = {}
+    for _, rw in facts:
+        became.setdefault(rw["original"].get("id") or rw["id"], set()).add(rw["id"])
+    refs = {rw[side].get(k) for _, rw in facts for side in ("original", "rewritten") for k in _REF_FIELDS}
+    refs |= {v for held in (gone, kept) for keys in held.values() for k in _REF_FIELDS for v in keys.get(k, [])}
+    now_at = await _merged_into(runner, ns, refs - {None})
+
+    def same(key: str, left: Any, right: Any) -> bool:
+        """Compare two values, an entity id as the entity it now stands for.
+
+        @param key (str): the key, as _fact_values gives it.
+        @param left (Any): the first value.
+        @param right (Any): the second value.
+        @return (bool): whether they are the same value.
+        """
+        if key in _REF_FIELDS:
+            left, right = now_at.get(left, left), now_at.get(right, right)
+        return _same_value(key, left, right)
+
+    found = []
+    for merge, rw in facts:
+        reached = pending = {rw["original"].get("id") or rw["id"], rw["id"]}
+        while pending:
+            pending = {to for fact in pending for to in became.get(fact, ())} - reached
+            reached = reached | pending
+        held = [kv for side in ("original", "rewritten") for kv in _fact_values(rw["kind"], rw[side]).items()]
+        if any(
+            any(same(key, value, v) for v in gone[fact].get(key, []))
+            and not any(same(key, value, v) for v in kept.get(fact, {}).get(key, []))
+            for fact in reached & gone.keys()
+            for key, value in held
+        ):
+            found.append(merge)
+    return _dedup_list(found)
+
+
 async def _unstate_facts(
     runner: GraphPrimitives, ns: str, erased: list[dict], others: list[dict], targets: Iterable[str], write: bool
 ) -> dict[str, str | None]:
@@ -8939,6 +8997,7 @@ async def erase_source(
     held = await _entities_held(runner, ns, kinds["entity"], gone, refs)
     kinds["entity"] = [eid for eid in kinds["entity"] if eid not in held]
     merges = _dedup_list(m for row in rows for entry in evidence_via(row) for m in entry.split())
+    merges = _dedup_list([*merges, *await _merges_keeping(runner, ns, rows, others)])
     versions = [row["id"] for row in await _version_nodes(runner, ns, source_id)]
     chunks = await _edges_into(runner, ns, L_SOURCE_VERSION, L_CHUNK, "from_in", versions, type=R_HAS_CHUNK)
     counts: dict[str, Any] = {

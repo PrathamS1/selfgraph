@@ -2043,3 +2043,24 @@ def test_1976_erase_gives_back_an_entity_through_two_merges():
     for source in ("c", "b"):
         run(g.sources.erase(source))
         assert [p.about_entity for p in run(g.preferences.list()).items] == ["tool:store"], source
+
+
+def test_1976_erase_takes_a_value_off_preferences_a_merge_joined():
+    note = {"properties": {"note": "SECRET"}, "strength": 0.4}
+    for joined in ("person:anne", "topic:chai"):
+        g = fresh_graph("src")
+        for name, type in (("Ann", "Person"), ("Anne", "Person"), ("Tea", "Topic"), ("Chai", "Topic")):
+            run(g.entities.create(name, type))
+        tea = {"subject_entity": "person:ann", "key": "drink", "value_entity": "topic:tea"}
+        by_subject = joined == "person:anne"
+        other = {**tea, "subject_entity" if by_subject else "value_entity": joined}
+        noted, bare = (other, tea) if by_subject else (tea, other)
+        for source, facts in (("a", noted), ("b", {**noted, **note}), ("c" if by_subject else "b", bare)):
+            run(g.insert.facts({"preferences": [facts]}, source_id=source))
+        survivor = "person:ann" if by_subject else "topic:tea"
+        [merge] = run(g.entities.merge(survivor, joined)).merges
+        run(g.sources.erase("b"))
+        if by_subject:
+            with pytest.raises(NotFoundError):
+                run(g.entities.unmerge(merge.id))
+        assert [(p.strength, p.properties) for p in run(g.preferences.list()).items] == [(None, {})], joined

@@ -1366,15 +1366,20 @@ export function editsBefore(rows: readonly Props[], at: string): Props[] {
  * @return (Promise<NodeRow[]>): the same rows with both sets of values.
  */
 export async function joinSaid(runner: GraphPrimitives, ns: string, rows: readonly NodeRow[]): Promise<NodeRow[]> {
-  const saying = rows.filter(([, row]) => evidenceValues(row).said).map(([evid]) => evid);
-  const stored = await nodesById(runner, ns, L_EVIDENCE, saying);
+  const facts = rows.filter(([, row]) => lower((row.target_id as string).split(":", 1)[0]!) in FACT_FIELDS);
+  const stored = await nodesById(
+    runner,
+    ns,
+    L_EVIDENCE,
+    facts.map(([evid]) => evid),
+  );
   return rows.map(([evid, row]) => {
     const values = evidenceValues(row);
     const had = stored.has(evid) ? evidenceValues(stored.get(evid)!).said : undefined;
     if (had === undefined) return [evid, row];
     const both: Record<string, Statement[]> = {};
     for (const key of Object.keys({ ...had, ...values.said })) {
-      const all = [...(had[key] ?? []), ...(values.said![key] ?? [])];
+      const all = [...(had[key] ?? []), ...(values.said?.[key] ?? [])];
       const once = all.filter((s, i) => !all.slice(0, i).some((t) => deepEqual(s, t)));
       both[key] = once.sort((a, b) => comparePy(a[1], b[1]));
     }
@@ -9613,6 +9618,73 @@ async function mergedInto(runner: Runner, ns: string, eids: readonly string[]): 
 }
 
 /**
+ * The values some evidence rows state of preferences, a removal left out.
+ *
+ * @param rows (readonly Props[]): the evidence rows.
+ * @return (Map<string, Map<string, unknown[]>>): the values by target and key.
+ */
+function saidValues(rows: readonly Props[]): Map<string, Map<string, unknown[]>> {
+  const out = new Map<string, Map<string, unknown[]>>();
+  for (const row of rows) {
+    const target = row.target_id as string;
+    for (const [key, said] of Object.entries(evidenceValues(row).said ?? {})) {
+      const keys = out.get(target) ?? new Map<string, unknown[]>();
+      const values = said.map(([v]) => v).filter((v) => v !== null);
+      out.set(target, keys.set(key, [...(keys.get(key) ?? []), ...values]));
+    }
+  }
+  return out;
+}
+
+/**
+ * Find the merges whose record keeps a value that only an erased source stated of a preference it rewrote.
+ *
+ * @param runner (Runner): graph runner.
+ * @param ns (string): namespace.
+ * @param erased (readonly Props[]): the erased source's evidence rows.
+ * @param others (readonly Props[]): the other evidence rows of the targets it backs.
+ * @return (Promise<string[]>): the merge ids.
+ */
+async function mergesKeeping(
+  runner: Runner,
+  ns: string,
+  erased: readonly Props[],
+  others: readonly Props[],
+): Promise<string[]> {
+  const [gone, kept] = [saidValues(erased), saidValues(others)];
+  if (!gone.size) return [];
+  const rows = await scan(nodeListing(runner, ns, L_MERGE_ENTRY, { equals: { kind: "rewrite" } }), BATCH);
+  const facts = rows.flatMap((row) => {
+    const rw = loadsStored<Props>(row, "value_json", {}, "object");
+    if (!((rw.kind as string) in FACT_FIELDS)) return [];
+    const sides = [rw.original, rw.rewritten] as Props[];
+    const from = (sides[0]!.id as string | null | undefined) || (rw.id as string);
+    return [{ merge: row.merge_id as string, kind: rw.kind as FactKind, from, to: rw.id as string, sides }];
+  });
+  const became = new Map<string, string[]>();
+  for (const { from, to } of facts) became.set(from, [...(became.get(from) ?? []), to]);
+  const said = [...gone.values(), ...kept.values()];
+  const refs = [
+    ...facts.flatMap(({ sides }) => sides.flatMap((side) => REF_FIELDS.map((k) => side[k]))),
+    ...said.flatMap((keys) => REF_FIELDS.flatMap((k) => keys.get(k) ?? [])),
+  ];
+  const nowAt = await mergedInto(runner, ns, dedupList(refs.filter((ref) => (ref ?? null) !== null) as string[]));
+  const states = (values: readonly unknown[] | undefined, key: string, value: unknown): boolean => {
+    const at = (v: unknown): unknown => (REF_FIELDS.includes(key) ? (nowAt.get(v as string) ?? v) : v);
+    return (values ?? []).some((v) => sameValue(key, at(value), at(v)));
+  };
+  const keeps = facts.filter(({ kind, from, to, sides }) => {
+    const reached = new Set([from, to]);
+    for (const fact of reached) for (const next of became.get(fact) ?? []) reached.add(next);
+    const held = sides.flatMap((side) => Object.entries(factValues(kind, side)));
+    return [...reached].some((fact) =>
+      held.some(([k, v]) => states(gone.get(fact)?.get(k), k, v) && !states(kept.get(fact)?.get(k), k, v)),
+    );
+  });
+  return dedupList(keeps.map(({ merge }) => merge));
+}
+
+/**
  * Take the property values and fields only an erased source stated off the preferences that stay, every version
  * included. Each goes back to what other evidence had last stated by then, a removal included.
  *
@@ -9756,9 +9828,10 @@ export async function eraseSource(
   const refs = await unstateFacts(runner, ns, rows, others, shared, false);
   const held = await entitiesHeld(runner, ns, kinds.get("entity")!, gone, refs);
   const entities = kinds.get("entity")!.filter((eid) => !held.has(eid));
-  const merges = dedupList(
-    rows.flatMap((row) => evidenceVia(row).flatMap((entry) => entry.split(" ").filter(Boolean))),
-  );
+  const merges = dedupList([
+    ...rows.flatMap((row) => evidenceVia(row).flatMap((entry) => entry.split(" ").filter(Boolean))),
+    ...(await mergesKeeping(runner, ns, rows, others)),
+  ]);
   const versions = (await versionNodes(runner, ns, sourceId)).map(idOf);
   const chunks = await edgesAt(
     runner,
