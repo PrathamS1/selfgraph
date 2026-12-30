@@ -144,6 +144,22 @@ await forEachStore("erase of a shared preference (#1976)", (store) => {
   });
 
   it.each([
+    [false, null],
+    [true, "tool:pg"],
+  ])("takes a deleted entity off the history, retired %s", async (retired, expected) => {
+    const g = open();
+    await g.insert.facts(stating({ about_entity: "tool:pg" }), { source_id: "a" });
+    await g.insert.facts(stating({ about_entity: "tool:kv" }), { source_id: "b" });
+    if (retired) await g.preferences.create("person:ann", "db", "tool:redis", { stance: "disinterest" });
+    await g.entities.delete("tool:kv");
+    await g.sources.erase("b");
+    const versions = await g.preferences.versions(preferenceId("person:ann", "preference", "db", "tool:redis"));
+    const named = versions.map((v) => v.about_entity);
+    expect(named).not.toContain("tool:kv");
+    expect(named[0]).toBe(expected);
+  });
+
+  it.each([
     ["tool:kv", null, null],
     ["undo tool:kv", null, null],
     ["undo tool:kv", "tool:store", "tool:store"],

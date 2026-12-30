@@ -9644,17 +9644,18 @@ async function unstateFacts(
   };
   const [gone, kept] = [statements(erased), statements(others)];
   const refs = [...gone.keys()].flatMap((t) =>
-    [gone.get(t), kept.get(t)].flatMap((keys) =>
-      keys === undefined ? [] : REF_FIELDS.filter((k) => keys.has(k)).map((k) => [keys, k] as const),
-    ),
+    [gone, kept].flatMap((held) => {
+      const keys = held.get(t);
+      return keys === undefined ? [] : REF_FIELDS.filter((k) => keys.has(k)).map((k) => [keys, k, held] as const);
+    }),
   );
   const named = refs.flatMap(([keys, k]) => keys.get(k)!.flatMap(([ref]) => (ref === null ? [] : [ref as string])));
   const nowAt = await mergedInto(runner, ns, named);
-  for (const [keys, k] of refs) {
-    const stored = keys.get(k)!.filter(([ref]) => ref === null || nowAt.has(ref as string));
+  for (const [keys, k, held] of refs) {
+    const given = keys.get(k)!.filter(([ref]) => held === gone || ref === null || nowAt.has(ref as string));
     keys.set(
       k,
-      stored.map(([ref, at, via]) => [ref === null ? null : nowAt.get(ref as string)!, at, via]),
+      given.map(([ref, at, via]) => [nowAt.get(ref as string) ?? ref, at, via]),
     );
   }
   const left = (target: string, held: JsonObject, at: string): JsonObject => {

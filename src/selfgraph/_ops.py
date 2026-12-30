@@ -8841,10 +8841,11 @@ async def _unstate_facts(
         return out
 
     gone, kept = statements(erased), statements(others)
-    refs = [(held[t], k) for held in (gone, kept) for t in gone if t in held for k in _REF_FIELDS if k in held[t]]
-    now_at = await _merged_into(runner, ns, {ref for keys, k in refs for ref, *_ in keys[k] if ref is not None})
-    for keys, k in refs:
-        keys[k] = [[ref and now_at[ref], at, via] for ref, at, via in keys[k] if ref is None or ref in now_at]
+    refs = [(held, t, k) for held in (gone, kept) for t in gone if t in held for k in _REF_FIELDS if k in held[t]]
+    now_at = await _merged_into(runner, ns, {ref for held, t, k in refs for ref, *_ in held[t][k] if ref is not None})
+    for held, t, k in refs:
+        given = [s for s in held[t][k] if held is gone or s[0] is None or s[0] in now_at]
+        held[t][k] = [[now_at.get(ref, ref), at, via] for ref, at, via in given]
 
     def left(target: str, held: Mapping[str, Any], at: str) -> dict[str, Any]:
         """The values left of a stored version.

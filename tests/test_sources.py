@@ -2017,3 +2017,17 @@ def test_1976_erase_takes_an_entity_it_gave_back_through_a_merge(known):
     for source, expected in (("c", "tool:store"), ("b", None)):
         run(g.sources.erase(source))
         assert [p.about_entity for p in run(g.preferences.list()).items] == [expected]
+
+
+def test_1976_erase_takes_a_deleted_entity_off_the_history_of_a_preference():
+    for retired, expected in ((False, None), (True, "tool:pg")):
+        g = fresh_graph("src")
+        for source, about in (("a", "tool:pg"), ("b", "tool:kv")):
+            run(g.insert.facts(_shared_preference({"about_entity": about}), source_id=source))
+        if retired:
+            run(g.preferences.create("person:ann", "db", "tool:redis", stance="disinterest"))
+        run(g.entities.delete("tool:kv"))
+        run(g.sources.erase("b"))
+        history = run(g.preferences.versions(preference_id("person:ann", "preference", "db", "tool:redis")))
+        named = [v.about_entity for v in history]
+        assert "tool:kv" not in named and named[0] == expected, retired
