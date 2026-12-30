@@ -8857,7 +8857,8 @@ async def _unstate_facts(
         out = dict(held)
         for key, said in gone[target].items():
             value = held.get(key)
-            value = now_at.get(value, value) if key in _REF_FIELDS else value
+            if value is not None and key in _REF_FIELDS:
+                value = now_at.get(value, value)
             same = partial(_same_value, key, value)
             given = [when for v, when, _ in said if same(v) and (v is not None or when <= at)]
             if not given:
