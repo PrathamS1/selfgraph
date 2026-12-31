@@ -66,6 +66,7 @@ import {
   foldBridges,
   mergeBridges,
   mergeWarnings,
+  noteDecisionEvidence,
   planResolution,
   type Resolution,
   type ResolverMode,
@@ -1119,6 +1120,7 @@ export class Insert {
       );
       await ops.recordEvidence(tx, ns, stated, baseEvidence, createdAt, given);
 
+      if (resolution !== null) noteDecisionEvidence(resolution, stated, stating);
       const merges =
         resolution === null
           ? []
