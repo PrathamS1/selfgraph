@@ -9382,6 +9382,9 @@ def _named(rows: Iterable[dict]) -> set[str]:
     return {casefold(_clean_text(a)) for row in rows for a in evidence_values(row).get("aliases", [])}
 
 
+_RETIREMENT = ("invalidated_at", "invalidated_by", "invalidated_known_at")
+
+
 def _erased_starts(edges: list[dict], erased: list[dict], others: list[dict]) -> list[bool]:
     """Tell which versions of a relation start when only an erased source said so.
 
@@ -9413,21 +9416,57 @@ def _erased_starts(edges: list[dict], erased: list[dict], others: list[dict]) ->
     return out
 
 
-def _restarted(edges: list[dict], erased: list[dict], others: list[dict]) -> list[dict]:
-    """Give the versions of a relation that an erased source moved the start they would have without it.
-
-    A version takes the start of the one before it. The first version takes the start of the next one another source
-    or a hand write dated, or the newest start other evidence states. One left with no start keeps the created_at it
-    would then take effect at.
+def _kept_starts(edges: list[dict], erased: list[dict], others: list[dict]) -> list[tuple[str, dict]]:
+    """Date the starts that other evidence keeps from an erased source, so a later erase of that evidence takes them.
 
     @param edges (list[dict]): the relation's versions, oldest first.
     @param erased (list[dict]): the erased source's evidence rows of the relation.
     @param others (list[dict]): its other evidence rows.
+    @return (list[tuple[str, dict]]): the evidence rows to write, each start it keeps also stated when its version was.
+    """
+    said, kept, out = _stated_starts(erased), _stated_starts(others), {}
+    for edge, goes in zip(edges, _erased_starts(edges, erased, others), strict=True):
+        start, written = edge["props"].get("event_time"), edge["props"]["created_at"]
+        if goes or not start or not any(s == start and at <= written for at, s in said):
+            continue
+        if any(s == start and at <= written for at, s in kept):
+            continue
+        for row in others:
+            if any(s == start for _, s in _stated_starts([row])):
+                row = out.get(row["id"], row)
+                values = evidence_values(row)
+                starts = [[s, at or row.get("created_at")] for s, at in _row_starts(row)]
+                starts = sorted([*starts, [start, written]], key=lambda s: s[1] or "")
+                out[row["id"]] = {**row, **_values_props({**values, "starts": starts})}
+    return list(out.items())
+
+
+def _restarted(
+    edges: list[dict], erased: list[dict], others: list[dict], starts: Collection[tuple[str, str]]
+) -> list[dict]:
+    """Give the versions of a relation that an erased source moved the start they would have without it.
+
+    A version takes the start of the one before it, and that one's retirement when the erased source's later start is
+    what brought the relation back. A later version that only kept it back takes that retirement too. When other
+    evidence states a start from the retirement on while a version was the newest, that version starts there instead,
+    or at the write when the statement was undated. The first version takes the start of the next one another source
+    or a hand write dated, or the newest start other evidence states. One left with no start keeps the created_at it
+    would then take effect at.
+
+    A retirement stands only while the rival behind it still starts then, and does not come back on a version that no
+    statement wrote, which was restored once the retirement was over.
+
+    @param edges (list[dict]): the relation's versions, oldest first.
+    @param erased (list[dict]): the erased source's evidence rows of the relation.
+    @param others (list[dict]): its other evidence rows.
+    @param starts (Collection[tuple[str, str]]): the id and start of each rival version whose start stays.
     @return (list[dict]): the changed edge rows, oldest first.
     """
     moved = _erased_starts(edges, erased, others)
     others = sorted(others, key=lambda r: (r.get("created_at") or "", r["id"]))
     stated = [s for _, s in _stated_starts(others) if s]
+    later_on = [(at, s or at) for at, s in _stated_starts(others)]
+    stating = {at for at, _ in _stated_starts([*erased, *others])}
     out: list[dict] = []
     for i, edge in enumerate(edges):
         props = dict(edge["props"])
@@ -9443,6 +9482,27 @@ def _restarted(edges: list[dict], erased: list[dict], others: list[dict]) -> lis
             props["event_time"] = before.get("event_time")
             if props["event_time"] is None and was.get("event_time") != edge["props"]["event_time"]:
                 props["created_at"] = before["created_at"]
+        before = out[-1]["props"] if out else {}
+        end = before.get("invalidated_at") or ""
+        written = edge["props"]["created_at"]
+        until = edges[i + 1]["props"]["created_at"] if i + 1 < len(edges) else None
+        was_ended = i > 0 and edges[i - 1]["props"].get("invalidated_at")
+        kept_back = i > 0 and not was_ended and not props.get("invalidated_at")
+        restored = was_ended and written not in stating and props.get("invalidated_at") != was_ended
+        by = before.get("invalidated_by")
+        if (
+            end
+            and (moved[i] or (kept_back and (props.get("event_time") or "") < end))
+            and not restored
+            and (not by or _by_source(by) or (by, end) in starts)
+        ):
+            again = [s for s in later_on if s[0] >= written and (until is None or s[0] < until) and s[1] >= end]
+            if again:
+                at, start = min(again)
+                props.update({"event_time": None, "created_at": at} if start == at else {"event_time": start})
+            else:
+                props.update({k: before.get(k) for k in _RETIREMENT})
+                props["is_current"] = False
         out.append({**edge, "props": props})
     return [new for new, old in zip(out, edges, strict=True) if new["props"] != old["props"]]
 
@@ -9453,16 +9513,17 @@ async def _restart_relations(
     erased: list[dict],
     others: list[dict],
     caps: Mapping[str, RelationCap] | None,
-) -> None:
-    """Take the starts only an erased source stated off the relations that stay, in every version. A relation that was
-    ended, or that counts against a max_count limit, keeps its start.
+) -> tuple[list[dict], list[dict], list[dict]]:
+    """Take the starts only an erased source stated off the relations that stay, in every version.
 
     @param runner (GraphPrimitives): graph runner.
     @param ns (str): namespace.
     @param erased (list[dict]): the erased source's evidence rows.
     @param others (list[dict]): the other evidence rows of the targets it backs.
     @param caps (Mapping[str, RelationCap] | None): the schema's max_count limits, or None without a schema.
-    @return (None): nothing.
+    @return (tuple[list[dict], list[dict], list[dict]]): the newest edge rows of the relations changed that are
+        current, that a rival at the same max_count endpoint retired, and that went back to being retired. One that
+        was ended otherwise is in none, as its end stands.
     """
     said: dict[str, list[dict]] = {}
     also: dict[str, list[dict]] = {}
@@ -9470,17 +9531,79 @@ async def _restart_relations(
         for row in rows:
             held.setdefault(row["target_id"], []).append(row)
     rids = [t for t in said if t in also and lower(t.partition(":")[0]) == "relation"]
-    writes = []
-    for rid, edges in (await _relation_versions(runner, ns, rids)).items():
-        capped = _cap_slots(caps or {}, edges[0]["type"], edges[0]["from_id"], edges[0]["to_id"])
-        if capped or any(e["props"].get("invalidated_at") for e in edges):
-            continue
-        changed = _restarted(sorted(edges, key=_revision), said[rid], also[rid])
-        writes += [(e["type"], e["from_id"], e["to_id"], e["props"]) for e in changed]
+    newest, writes, withdrawn, restated = [], [], [], []
+    versions = {
+        rid: sorted(edges, key=_revision) for rid, edges in (await _relation_versions(runner, ns, rids)).items()
+    }
+    rivals = _dedup_list(e["props"].get("invalidated_by") for edges in versions.values() for e in edges)
+    rivals = [by for by in rivals if by and not _by_source(by) and by not in versions]
+    every = {**versions, **await _relation_versions(runner, ns, rivals)}
+    starts = {
+        (rid, edge["props"].get("event_time") or edge["props"]["created_at"])
+        for rid, edges in every.items()
+        for edge, goes in zip(edges, _erased_starts(edges, said.get(rid, []), also.get(rid, [])), strict=True)
+        if not goes
+    }
+    for rid, edges in versions.items():
+        restated += _kept_starts(edges, said[rid], also[rid])
+        if changed := _restarted(edges, said[rid], also[rid], starts):
+            writes += [(e["type"], e["from_id"], e["to_id"], e["props"]) for e in changed]
+            newest.append(max([changed[-1], edges[-1]], key=_revision))
+            if edges[-1]["props"]["is_current"] and not newest[-1]["props"]["is_current"]:
+                withdrawn.append(newest[-1])
+    for batch in _batches(restated):
+        await runner.upsert_nodes(ns, L_EVIDENCE, batch)
+    if not writes:
+        return [], [], []
     writes.sort(key=lambda row: bool(row[3]["is_current"]))
     await schedule(runner, ns, [props for *_, props in writes])
     for batch in _batches(writes):
         await runner.create_edges(ns, L_ENTITY, L_ENTITY, batch)
+
+    def slots(edge: dict) -> set[tuple[str, str, str]]:
+        return {key for key, _ in _cap_slots(caps or {}, edge["type"], edge["from_id"], edge["to_id"])}
+
+    retired = [e for e in newest if not e["props"]["is_current"]]
+    again = [
+        e for e in retired if (by := every.get(e["props"].get("invalidated_by") or "")) and slots(e) & slots(by[0])
+    ]
+    return [e for e in newest if e["props"]["is_current"]], again, withdrawn
+
+
+async def _settle_restarted(
+    runner: GraphPrimitives,
+    ns: str,
+    restarted: tuple[list[dict], list[dict], list[dict]],
+    caps: Mapping[str, RelationCap] | None,
+    at: datetime,
+    only: Callable[[list[str]], Awaitable[Collection[str]]],
+) -> int:
+    """Settle again the max_count endpoints of the relations whose start an erase took back, and bring back what one
+    of them had retired before it went back to being retired itself.
+
+    @param runner (GraphPrimitives): graph runner.
+    @param ns (str): namespace.
+    @param restarted (tuple[list[dict], list[dict], list[dict]]): the relations' newest edge rows, as
+        _restart_relations gives them.
+    @param caps (Mapping[str, RelationCap] | None): the schema's max_count limits, or None without a schema.
+    @param at (datetime): the write's timestamp, the created_at of each restored revision.
+    @param only (Callable[[list[str]], Awaitable[Collection[str]]]): given the ids that would come back, reads those
+        that may.
+    @return (int): how many relations came back.
+    """
+    current, again, withdrawn = restarted
+    edges = [*current, *again, *withdrawn]
+    if not edges:
+        return 0
+    for eid in sorted({end for e in edges for end in (e["from_id"], e["to_id"])}):
+        await runner.lock_node(ns, L_ENTITY, eid)
+    versions = await _relation_versions(runner, ns, _dedup_list(e["props"]["id"] for e in edges))
+    newest = {rid: max(found, key=_revision) for rid, found in versions.items()}
+    retired = {rid: e for rid, e in newest.items() if not e["props"]["is_current"]}
+    back = await _freed_by(runner, ns, [e for e in withdrawn if e["props"]["id"] in retired], only)
+    held = {e["props"]["id"] for e in back}
+    back += [retired[rid] for e in again if (rid := e["props"]["id"]) in retired and rid not in held]
+    return await resettle_endpoints(runner, ns, newest.values(), caps, at, only=only, back=back)
 
 
 async def _unstate(
@@ -9834,10 +9957,11 @@ async def erase_source(
     heirs = _successors(newest)
     moved = {rid: by for rid, by in heirs.items() if by is not None}
     await repoint_retired(runner, ns, [e for e in newest if e["props"]["id"] in moved], moved)
-    await _restart_relations(runner, ns, rows, others, caps)
+    restarted = await _restart_relations(runner, ns, rows, others, caps)
     counts["restored_relations"] += await _resettle_retired(runner, ns, kept, caps, known, stated)
     back = await _freed_by(runner, ns, [e for e in newest if heirs.get(e["props"]["id"], "") is None], stated)
     counts["restored_relations"] += await resettle_endpoints(runner, ns, [], caps, known, only=stated, back=back)
+    counts["restored_relations"] += await _settle_restarted(runner, ns, restarted, caps, known, stated)
     if counts["restored_relations"]:
         live = await _live_sources(runner, ns, others)
         rids = {t for t in shared if lower(t.partition(":")[0]) == "relation"}

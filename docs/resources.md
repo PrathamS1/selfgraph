@@ -835,7 +835,7 @@ await graph.sources.erase("crm-export-2024");
   `strength`, `about_entity`, and properties, and a decision's `summary`,
   `rationale`, and `outcome_entity`. A relation's `event_time` that only this
   source stated goes back to the start it had before, or to one another source
-  states, unless the relation was ended or counts against a `max_count`. Each
+  states, and its `max_count` endpoints are settled again from there. Each
   evidence record keeps the values and the start its source stated, which is how
   erase tells them apart. A value a source changed counts as its own only until
   then. Erase also cleans the relation versions a tombstone keeps after a delete

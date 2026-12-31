@@ -10249,6 +10249,13 @@ function unstated(
   return out;
 }
 
+/** The newest edge rows an erase changed the start of, by how they settle again (see restartRelations). */
+interface Restarted {
+  current: EdgeRow[];
+  again: EdgeRow[];
+  withdrawn: EdgeRow[];
+}
+
 /**
  * Tell which versions of a relation start when only an erased source said so.
  *
@@ -10286,22 +10293,65 @@ function erasedStarts(edges: readonly EdgeRow[], erased: readonly Props[], other
 }
 
 /**
+ * Date the starts that other evidence keeps from an erased source, so a later erase of that evidence takes them.
+ *
+ * @param edges (readonly EdgeRow[]): the relation's versions, oldest first.
+ * @param erased (readonly Props[]): the erased source's evidence rows of the relation.
+ * @param others (readonly Props[]): its other evidence rows.
+ * @return (NodeRow[]): the evidence rows to write, each start it keeps also stated when its version was.
+ */
+function keptStarts(edges: readonly EdgeRow[], erased: readonly Props[], others: readonly Props[]): NodeRow[] {
+  const goes = erasedStarts(edges, erased, others);
+  const out = new Map<string, Props>();
+  edges.forEach(({ props }, i) => {
+    const written = props.created_at as string;
+    const start = (props.event_time as string | null | undefined) ?? null;
+    const by = (rows: readonly Props[]) => statedStarts(rows).some(([at, s]) => s === start && at <= written);
+    if (goes[i] || start === null || !by(erased) || by(others)) return;
+    for (const given of others) {
+      if (!statedStarts([given]).some(([, s]) => s === start)) continue;
+      const row = out.get(idOf(given)) ?? given;
+      const values = evidenceValues(row);
+      const starts = rowStarts(row).map(([s, at]): [string | null, string] => [s, at ?? (row.created_at as string)]);
+      starts.push([start, written]);
+      starts.sort((a, b) => comparePy(a[1], b[1]));
+      out.set(idOf(row), { ...row, ...valuesProps({ ...values, starts }) });
+    }
+  });
+  return [...out];
+}
+
+/**
  * Give the versions of a relation that an erased source moved the start they would have without it.
  *
- * A version takes the start of the one before it. The first version takes the start of the next one another source or
+ * A version takes the start of the one before it, and that one's retirement when the erased source's later start is
+ * what brought the relation back. A later version that only kept it back takes that retirement too. When other
+ * evidence states a start from the retirement on while a version was the newest, that version starts there instead,
+ * or at the write when the statement was undated. The first version takes the start of the next one another source or
  * a hand write dated, or the newest start other evidence states. One left with no start keeps the created_at it would
  * then take effect at.
+ *
+ * A retirement stands only while the rival behind it still starts then, and does not come back on a version that no
+ * statement wrote, which was restored once the retirement was over.
  *
  * @param edges (readonly EdgeRow[]): the relation's versions, oldest first.
  * @param erased (readonly Props[]): the erased source's evidence rows of the relation.
  * @param given (readonly Props[]): its other evidence rows.
+ * @param starts (ReadonlySet<string>): the id and start of each rival version whose start stays, as startKey joins them.
  * @return (EdgeRow[]): the changed edge rows, oldest first.
  */
-function restartedVersions(edges: readonly EdgeRow[], erased: readonly Props[], given: readonly Props[]): EdgeRow[] {
+function restartedVersions(
+  edges: readonly EdgeRow[],
+  erased: readonly Props[],
+  given: readonly Props[],
+  starts: ReadonlySet<string>,
+): EdgeRow[] {
   const moved = erasedStarts(edges, erased, given);
   const madeAt = (row: Props): string => (row.created_at as string) ?? "";
   const others = [...given].sort((a, b) => comparePy(madeAt(a), madeAt(b)) || comparePy(idOf(a), idOf(b)));
   const stated = statedStarts(others).flatMap(([, start]) => start ?? []);
+  const laterOn = statedStarts(others).map(([at, start]) => [at, start ?? at] as const);
+  const stating = new Set(statedStarts([...erased, ...others]).map(([at]) => at));
   const out: EdgeRow[] = [];
   edges.forEach((edge, i) => {
     const props = { ...edge.props };
@@ -10319,21 +10369,51 @@ function restartedVersions(edges: readonly EdgeRow[], erased: readonly Props[], 
         props.created_at = before.created_at;
       }
     }
+    const before = out[i - 1]?.props;
+    const end = before?.invalidated_at as string | null | undefined;
+    const wasEnded = edges[i - 1]?.props.invalidated_at;
+    const keptBack = i > 0 && !wasEnded && !props.invalidated_at;
+    const restored = wasEnded && !stating.has(madeAt(edge.props)) && props.invalidated_at !== wasEnded;
+    const by = before?.invalidated_by as string | null | undefined;
+    if (
+      before &&
+      end &&
+      (moved[i] || (keptBack && ((props.event_time as string) ?? "") < end)) &&
+      !restored &&
+      (!by || bySource(by) || starts.has(startKey(by, end)))
+    ) {
+      const until = edges[i + 1]?.props.created_at as string | undefined;
+      const [again] = laterOn
+        .filter(([at, start]) => at >= madeAt(edge.props) && (until === undefined || at < until) && start >= end)
+        .sort((a, b) => comparePy(a[0], b[0]) || comparePy(a[1], b[1]));
+      if (again) {
+        const [at, start] = again;
+        Object.assign(props, start === at ? { event_time: null, created_at: at } : { event_time: start });
+      } else {
+        props.invalidated_at = end;
+        props.invalidated_by = before.invalidated_by ?? null;
+        props.invalidated_known_at = before.invalidated_known_at ?? null;
+        props.is_current = false;
+      }
+    }
     out.push({ ...edge, props });
   });
   return out.filter((edge, i) => !deepEqual(edge.props, edges[i]!.props));
 }
 
+const startKey = (rid: string, start: unknown): string => JSON.stringify([rid, start]);
+
 /**
- * Take the starts only an erased source stated off the relations that stay, in every version. A relation that was
- * ended, or that counts against a max_count limit, keeps its start.
+ * Take the starts only an erased source stated off the relations that stay, in every version.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param erased (readonly Props[]): the erased source's evidence rows.
  * @param others (readonly Props[]): the other evidence rows of the targets it backs.
  * @param caps (ReadonlyMap<string, RelationCap> | null): the schema's max_count limits, or null without a schema.
- * @return (Promise<void>): nothing.
+ * @return (Promise<Restarted>): the newest edge rows of the relations changed that are current, that a rival at the
+ *   same max_count endpoint retired, and that went back to being retired. One that was ended otherwise is in none, as
+ *   its end stands.
  */
 async function restartRelations(
   runner: Runner,
@@ -10341,7 +10421,7 @@ async function restartRelations(
   erased: readonly Props[],
   others: readonly Props[],
   caps: ReadonlyMap<string, RelationCap> | null,
-): Promise<void> {
+): Promise<Restarted> {
   const byTarget = (rows: readonly Props[]): Map<string, Props[]> => {
     const held = new Map<string, Props[]>();
     for (const row of rows) held.set(row.target_id as string, [...(held.get(row.target_id as string) ?? []), row]);
@@ -10349,15 +10429,39 @@ async function restartRelations(
   };
   const [said, also] = [byTarget(erased), byTarget(others)];
   const rids = [...said.keys()].filter((t) => also.has(t) && lower(t.split(":", 1)[0]!) === "relation");
+  const newest: EdgeRow[] = [];
+  const withdrawn: EdgeRow[] = [];
   const writes: EdgeWrite[] = [];
+  const restated: NodeRow[] = [];
+  const versions = new Map<string, EdgeRow[]>();
   for (const [rid, found] of await relationVersions(runner, ns, rids)) {
-    const { type, from_id, to_id } = found[0]!;
-    const capped = capSlots(caps ?? new Map(), type, from_id, to_id).length > 0;
-    if (capped || found.some((e) => e.props.invalidated_at)) continue;
-    const edges = [...found].sort((a, b) => revisionOf(a) - revisionOf(b));
-    const changed = restartedVersions(edges, said.get(rid)!, also.get(rid)!);
-    for (const e of changed) writes.push([e.type, e.from_id, e.to_id, e.props]);
+    versions.set(
+      rid,
+      [...found].sort((a, b) => revisionOf(a) - revisionOf(b)),
+    );
   }
+  const retirers = [...versions.values()].flat().map((e) => (e.props.invalidated_by as string | null) ?? "");
+  const rivals = dedupList(retirers).filter((by) => by && !bySource(by) && !versions.has(by));
+  const every = new Map([...versions, ...(await relationVersions(runner, ns, rivals))]);
+  const starts = new Set<string>();
+  for (const [rid, edges] of every) {
+    const goes = erasedStarts(edges, said.get(rid) ?? [], also.get(rid) ?? []);
+    edges.forEach(({ props }, i) => {
+      if (!goes[i]) starts.add(startKey(rid, props.event_time ?? props.created_at));
+    });
+  }
+  for (const [rid, edges] of versions) {
+    restated.push(...keptStarts(edges, said.get(rid)!, also.get(rid)!));
+    const changed = restartedVersions(edges, said.get(rid)!, also.get(rid)!, starts);
+    if (!changed.length) continue;
+    for (const e of changed) writes.push([e.type, e.from_id, e.to_id, e.props]);
+    const last = edges.at(-1)!;
+    const head = revisionOf(changed.at(-1)!) === revisionOf(last) ? changed.at(-1)! : last;
+    newest.push(head);
+    if (last.props.is_current && !head.props.is_current) withdrawn.push(head);
+  }
+  for (const batch of batches(restated)) await runner.upsertNodes(ns, L_EVIDENCE, batch);
+  if (!writes.length) return { current: [], again: [], withdrawn: [] };
   writes.sort((a, b) => Number(Boolean(a[3].is_current)) - Number(Boolean(b[3].is_current)));
   await schedule(
     runner,
@@ -10365,6 +10469,49 @@ async function restartRelations(
     writes.map(([, , , props]) => props),
   );
   for (const batch of batches(writes)) await runner.createEdges(ns, L_ENTITY, L_ENTITY, batch);
+  const retired = newest.filter((e) => !e.props.is_current);
+  const slots = (edge: EdgeRow): string[] =>
+    capSlots(caps ?? new Map(), edge.type, edge.from_id, edge.to_id).map(([key]) => JSON.stringify(key));
+  const again = retired.filter((e) => {
+    const rival = every.get(e.props.invalidated_by as string)?.[0];
+    return rival !== undefined && slots(e).some((key) => slots(rival).includes(key));
+  });
+  return { current: newest.filter((e) => e.props.is_current), again, withdrawn };
+}
+
+/**
+ * Settle again the max_count endpoints of the relations whose start an erase took back, and bring back what one of
+ * them had retired before it went back to being retired itself.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param restarted (Restarted): the relations' newest edge rows, as restartRelations gives them.
+ * @param caps (ReadonlyMap<string, RelationCap> | null): the schema's max_count limits, or null without a schema.
+ * @param at (Date): the write's timestamp, the created_at of each restored revision.
+ * @param only (Function): given the ids that would come back, reads those that may.
+ * @return (Promise<number>): how many relations came back.
+ */
+async function settleRestarted(
+  runner: Runner,
+  ns: string,
+  restarted: Restarted,
+  caps: ReadonlyMap<string, RelationCap> | null,
+  at: Date,
+  only: (ids: string[]) => Promise<ReadonlySet<string>>,
+): Promise<number> {
+  const edges = [...restarted.current, ...restarted.again, ...restarted.withdrawn];
+  if (!edges.length) return 0;
+  for (const eid of [...new Set(edges.flatMap((e) => [e.from_id, e.to_id]))].sort(comparePy)) {
+    await runner.lockNode(ns, L_ENTITY, eid);
+  }
+  const versions = await relationVersions(runner, ns, dedupList(edges.map((e) => idOf(e.props))));
+  const newest = new Map([...versions].map(([rid, found]) => [rid, newestEdge(found)!]));
+  const isRetired = (e: EdgeRow): boolean => newest.get(idOf(e.props))?.props.is_current === false;
+  const back = await freedBy(runner, ns, restarted.withdrawn.filter(isRetired), only);
+  const held = new Set(back.map((e) => idOf(e.props)));
+  const waiting = restarted.again.filter((e) => isRetired(e) && !held.has(idOf(e.props)));
+  back.push(...waiting.map((e) => newest.get(idOf(e.props))!));
+  return resettleEndpoints(runner, ns, newest.values(), caps, at, false, only, new Set(), false, back);
 }
 
 /**
@@ -10790,7 +10937,7 @@ export async function eraseSource(
   const moved = new Map([...heirs].filter((heir): heir is [string, string] => heir[1] !== null));
   const repointed = newest.filter((e) => moved.has(idOf(e.props)));
   await repointRetired(runner, ns, repointed, moved);
-  await restartRelations(runner, ns, rows, others, caps);
+  const restarted = await restartRelations(runner, ns, rows, others, caps);
   counts.restored_relations += await resettleRetired(runner, ns, kept, caps, known, stated);
   const withdrawn = newest.filter((e) => heirs.get(idOf(e.props)) === null);
   const back = await freedBy(runner, ns, withdrawn, stated);
@@ -10806,6 +10953,7 @@ export async function eraseSource(
     false,
     back,
   );
+  counts.restored_relations += await settleRestarted(runner, ns, restarted, caps, known, stated);
   if (counts.restored_relations) {
     const live = await liveSources(runner, ns, others);
     const rids = [...shared].filter((t) => lower(t.split(":", 1)[0]!) === "relation").sort(comparePy);
